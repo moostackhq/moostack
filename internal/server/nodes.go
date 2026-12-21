@@ -41,9 +41,10 @@ const (
 	joinRollbackTimeout = 30 * time.Second
 	minWorkerMemoryMiB   = 806
 	maxWorkerMemoryMiB   = 16 * 1024 * 1024
-	joinTokenExpiredMsg     = "join token expired"
-	joinTokenExpiringIntent = "join token expiring"
-	maxPendingJoinRollbacks = 256
+	joinTokenExpiredMsg         = "join token expired"
+	joinTokenExpiringIntent     = "join token expiring"
+	joinTokenPrepInterruptedMsg = "join preparation interrupted"
+	maxPendingJoinRollbacks     = 256
 )
 
 var (
@@ -405,7 +406,41 @@ func joinTokenActive(tok store.JoinTokenRecord, now time.Time) bool {
 	return !tok.Status.Terminal() && tok.Error == "" && tok.RevokedAt == nil && tok.ExpiresAt.After(now)
 }
 
+func (s *Service) setPreparingJoinToken(id string) {
+	if id == "" {
+		return
+	}
+	s.joinMu.Lock()
+	if s.preparingJoins == nil {
+		s.preparingJoins = map[string]struct{}{}
+	}
+	s.preparingJoins[id] = struct{}{}
+	s.joinMu.Unlock()
+}
+
+func (s *Service) clearPreparingJoinToken(id string) {
+	if id == "" {
+		return
+	}
+	s.joinMu.Lock()
+	delete(s.preparingJoins, id)
+	s.joinMu.Unlock()
+}
+
+func (s *Service) isPreparingJoinToken(id string) bool {
+	if id == "" {
+		return false
+	}
+	s.joinMu.Lock()
+	_, ok := s.preparingJoins[id]
+	s.joinMu.Unlock()
+	return ok
+}
+
 func (s *Service) isJoinTokenActive(tok store.JoinTokenRecord, now time.Time) bool {
+	if tok.Status == store.JoinTokenPending && tok.BundleFetchedAt != nil && !s.isPreparingJoinToken(tok.ID) {
+		return false
+	}
 	return joinTokenActive(tok, now) && !s.hasPendingJoinRollback(tok.ID)
 }
 
@@ -874,6 +909,8 @@ func (s *Service) prepareNodeJoinLocked(ctx context.Context, id string, secretHa
 		}
 		return PrepareNodeJoinResponse{}, fmt.Errorf("%w: join token is rolling back", store.ErrConflict)
 	}
+	s.setPreparingJoinToken(id)
+	defer s.clearPreparingJoinToken(id)
 	now := time.Now().UTC()
 	ej, hasEJ := s.getEphemeralJoin(id)
 	tok, err := s.store.ClaimJoinTokenBundle(ctx, id, secretHash, now)
@@ -886,7 +923,9 @@ func (s *Service) prepareNodeJoinLocked(ctx context.Context, id string, secretHa
 	rollbackClaimedLocked := func(reason string) {
 		undo, cancel := lockAwareRollbackContext(ctx, joinRollbackTimeout)
 		defer cancel()
-		_ = s.rollbackJoinTokenLocked(undo, tok, reason, store.JoinTokenFailed)
+		if rerr := s.rollbackJoinTokenLocked(undo, tok, reason, store.JoinTokenFailed); rerr != nil {
+			s.recordPendingJoinRollback(tok.ID, reason, store.JoinTokenFailed, time.Now().UTC())
+		}
 	}
 	if !hasEJ && req.Mode != "cli" {
 		rollbackClaimedLocked("join session expired on server restart")
@@ -986,10 +1025,7 @@ func (s *Service) prepareNodeJoinLocked(ctx context.Context, id string, secretHa
 	}
 
 	if err := s.reconcilePendingNodeIsolationLocked(ctx, &plannedNode, "", ""); err != nil {
-		undo, cancel := lockAwareRollbackContext(ctx, joinRollbackTimeout)
-		defer cancel()
-		_ = s.reconcilePendingNodeIsolationLocked(undo, nil, nodeName, tok.ID)
-		_ = s.rollbackJoinTokenLocked(undo, tok, err.Error(), store.JoinTokenFailed)
+		rollbackClaimedLocked(err.Error())
 		return PrepareNodeJoinResponse{}, fmt.Errorf("reconciling pre-join node isolation: %w", err)
 	}
 
@@ -1006,8 +1042,9 @@ func (s *Service) prepareNodeJoinLocked(ctx context.Context, id string, secretHa
 	if err := s.store.UpdateJoinToken(ctx, tok); err != nil {
 		undo, cancel := lockAwareRollbackContext(ctx, joinRollbackTimeout)
 		defer cancel()
-		_ = s.reconcilePendingNodeIsolationLocked(undo, nil, nodeName, tok.ID)
-		_ = s.rollbackJoinTokenLocked(undo, origTok, err.Error(), store.JoinTokenFailed)
+		if rerr := s.rollbackJoinTokenLocked(undo, origTok, err.Error(), store.JoinTokenFailed); rerr != nil {
+			s.recordPendingJoinRollback(origTok.ID, err.Error(), store.JoinTokenFailed, time.Now().UTC())
+		}
 		return PrepareNodeJoinResponse{}, fmt.Errorf("updating prepared join token: %w", err)
 	}
 	s.deleteEphemeralJoin(id)
@@ -1229,6 +1266,8 @@ func (s *Service) FailNodeJoin(ctx context.Context, id, secret, reason string) e
 	reason = cmp.Or(strings.TrimSpace(reason), "join failed")
 	if reason == joinTokenExpiringIntent {
 		reason = joinTokenExpiredMsg
+	} else if reason == joinTokenPrepInterruptedMsg {
+		reason = "join failed"
 	}
 	return s.rollbackJoinToken(ctx, tok, reason, store.JoinTokenFailed)
 }
@@ -1354,9 +1393,52 @@ func (s *Service) rollbackJoinToken(ctx context.Context, tok store.JoinTokenReco
 	}
 	s.joinOpMu.Lock()
 	defer s.joinOpMu.Unlock()
-	return s.ops.RunSync(ctx, "node.join-rollback", func(opCtx context.Context) error {
+	err := s.ops.RunSync(ctx, "node.join-rollback", func(opCtx context.Context) error {
 		return s.rollbackJoinTokenLocked(opCtx, tok, reason, status)
 	})
+	if err != nil {
+		s.persistDeferredRollbackIntentLocked(ctx, tok, reason, status, time.Now().UTC())
+	}
+	return err
+}
+
+func (s *Service) persistDeferredRollbackIntentLocked(ctx context.Context, tok store.JoinTokenRecord, reason string, status store.JoinTokenStatus, now time.Time) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	cur, gerr := s.store.GetJoinToken(saveCtx, tok.ID)
+	if gerr != nil {
+		if reason == joinTokenPrepInterruptedMsg {
+			return
+		}
+	} else {
+		if cur.Status.Terminal() {
+			s.clearPendingJoinRollback(tok.ID)
+			return
+		}
+		if reason == joinTokenPrepInterruptedMsg && cur.Status != store.JoinTokenPending && cur.Error == "" && cur.RevokedAt == nil && !s.hasPendingJoinRollback(cur.ID) {
+			return
+		}
+		tok = cur
+	}
+	if tok.RevokedAt != nil {
+		status = store.JoinTokenRevoked
+	}
+	intentRevokedAt := now
+	if pending, ok := s.pendingJoinRollback(tok.ID); ok {
+		if pending.status == store.JoinTokenRevoked {
+			status = store.JoinTokenRevoked
+			if pending.revokedAt != nil {
+				intentRevokedAt = *pending.revokedAt
+			}
+		}
+		if reason == "" && pending.reason != "" {
+			reason = pending.reason
+		}
+	}
+	s.recordPendingJoinRollback(tok.ID, reason, status, now)
+	if gerr == nil {
+		s.persistRollbackIntentLocked(saveCtx, tok, reason, status, now, intentRevokedAt)
+	}
 }
 
 func (s *Service) hasActiveReplacementJoinTokenLocked(ctx context.Context, selfID, nodeName string, now time.Time) (bool, error) {
@@ -1384,6 +1466,9 @@ func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTok
 	if inStore {
 		if cur.Status.Terminal() {
 			s.clearPendingJoinRollback(tok.ID)
+			return nil
+		}
+		if reason == joinTokenPrepInterruptedMsg && cur.Status != store.JoinTokenPending && cur.Error == "" && cur.RevokedAt == nil && !s.hasPendingJoinRollback(cur.ID) {
 			return nil
 		}
 		tok = cur
@@ -1479,6 +1564,13 @@ func (s *Service) rollbackJoinTokenLocked(ctx context.Context, tok store.JoinTok
 				s.persistRollbackIntentLocked(ctx, tok, reason, status, now, intentRevokedAt)
 			}
 			return fmt.Errorf("reconciling node isolation for %s: %w", tok.NodeName, err)
+		}
+	} else if tok.BundleFetchedAt != nil {
+		if err := s.reconcilePendingNodeIsolationLocked(ctx, nil, "", tok.ID); err != nil {
+			if inStore && !intentPersisted {
+				s.persistRollbackIntentLocked(ctx, tok, reason, status, now, intentRevokedAt)
+			}
+			return fmt.Errorf("reconciling node isolation for %s: %w", cmp.Or(tok.NodeName, tok.ID), err)
 		}
 	}
 
@@ -1606,7 +1698,8 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 	}
 	for _, tok := range active {
 		pending, hasPending := s.pendingJoinRollback(tok.ID)
-		rollingBack := tok.Error != "" || tok.RevokedAt != nil || hasPending
+		orphanedPrep := tok.Status == store.JoinTokenPending && tok.BundleFetchedAt != nil && !s.isPreparingJoinToken(tok.ID)
+		rollingBack := tok.Error != "" || tok.RevokedAt != nil || hasPending || orphanedPrep
 		if !rollingBack && nodesErr == nil && tok.Status == store.JoinTokenPrepared && tok.NodeName != "" {
 			superseded := !tok.ExpiresAt.After(now) && activeByName[tok.NodeName] != "" && activeByName[tok.NodeName] != tok.ID
 			if !superseded && !tok.ExpiresAt.After(now) {
@@ -1646,6 +1739,9 @@ func (s *Service) ReconcileJoinTokens(ctx context.Context) error {
 			case tok.Error != "" || (hasPending && pending.status == store.JoinTokenFailed):
 				targetStatus = store.JoinTokenFailed
 				reason = cmp.Or(tok.Error, pending.reason, "join failed")
+			case orphanedPrep:
+				targetStatus = store.JoinTokenFailed
+				reason = joinTokenPrepInterruptedMsg
 			}
 			if rerr := s.rollbackJoinToken(ctx, tok, reason, targetStatus); rerr != nil {
 				slog.WarnContext(ctx, "expiring join token", "id", tok.ID, "err", rerr)

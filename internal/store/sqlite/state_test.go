@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -334,6 +335,20 @@ func TestOperationLockIdempotencyLeaseAndCrashRecovery(t *testing.T) {
 	}
 	if !renewed.ExpiresAt.Equal(t0.Add(40 * time.Second)) {
 		t.Errorf("renewed ExpiresAt = %v, want %v", renewed.ExpiresAt, t0.Add(40*time.Second))
+	}
+	olderRenew, err := st.RenewOperationLock(ctx, "op-1", "boot-1", t0.Add(7*time.Second), 30*time.Second)
+	if err != nil {
+		t.Fatalf("RenewOperationLock(older now): %v", err)
+	}
+	if !olderRenew.ExpiresAt.Equal(t0.Add(40 * time.Second)) {
+		t.Errorf("olderRenew ExpiresAt = %v, want monotonic %v", olderRenew.ExpiresAt, t0.Add(40*time.Second))
+	}
+	persistedLock, err := st.GetOperationLock(ctx)
+	if err != nil {
+		t.Fatalf("GetOperationLock after older renewal: %v", err)
+	}
+	if !persistedLock.ExpiresAt.Equal(t0.Add(40 * time.Second)) {
+		t.Errorf("persisted ExpiresAt = %v, want monotonic %v", persistedLock.ExpiresAt, t0.Add(40*time.Second))
 	}
 	if _, err := st.RenewOperationLock(ctx, "op-other", "boot-1", t0.Add(12*time.Second), 30*time.Second); !errors.Is(err, store.ErrLockNotOwned) {
 		t.Errorf("RenewOperationLock(non-owner) err = %v, want ErrLockNotOwned", err)
@@ -744,5 +759,79 @@ CREATE TABLE apps (project TEXT NOT NULL, environment TEXT NOT NULL, name TEXT N
 	}
 	if err := restored.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestRenewOperationLockConcurrentAndBoundaries(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := t.Context()
+
+	t0 := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	if _, err := st.StartOperation(ctx, store.StartOperationParams{
+		ID:       "op-mono",
+		Kind:     "cluster.remove",
+		BootID:   "boot-1",
+		Now:      t0,
+		LeaseTTL: 30 * time.Second,
+	}); err != nil {
+		t.Fatalf("StartOperation: %v", err)
+	}
+
+	if _, err := st.RenewOperationLock(ctx, "op-mono", "boot-1", t0.Add(30*time.Second), 30*time.Second); !errors.Is(err, store.ErrLockNotOwned) {
+		t.Fatalf("RenewOperationLock(now == curExp) err = %v, want ErrLockNotOwned", err)
+	}
+
+	r1, err := st.RenewOperationLock(ctx, "op-mono", "boot-1", t0.Add(5*time.Second), 30*time.Second)
+	if err != nil || !r1.ExpiresAt.Equal(t0.Add(35*time.Second)) {
+		t.Fatalf("RenewOperationLock(+5s, 30s) = (%+v, %v), want +35s", r1, err)
+	}
+
+	rEq, err := st.RenewOperationLock(ctx, "op-mono", "boot-1", t0.Add(5*time.Second), 30*time.Second)
+	if err != nil || !rEq.ExpiresAt.Equal(t0.Add(35*time.Second)) {
+		t.Fatalf("RenewOperationLock(equal expiry) = (%+v, %v), want +35s", rEq, err)
+	}
+
+	rShortTTL, err := st.RenewOperationLock(ctx, "op-mono", "boot-1", t0.Add(10*time.Second), 10*time.Second)
+	if err != nil || !rShortTTL.ExpiresAt.Equal(t0.Add(35*time.Second)) {
+		t.Fatalf("RenewOperationLock(shorter TTL) = (%+v, %v), want +35s", rShortTTL, err)
+	}
+
+	if _, err := st.RenewOperationLock(ctx, "op-mono", "boot-1", t0.Add(10*time.Second), 0); err == nil {
+		t.Fatal("RenewOperationLock(ttl<=0) = nil, want error")
+	}
+
+	rAdvance, err := st.RenewOperationLock(ctx, "op-mono", "boot-1", t0.Add(10*time.Second), 30*time.Second)
+	if err != nil || !rAdvance.ExpiresAt.Equal(t0.Add(40*time.Second)) {
+		t.Fatalf("RenewOperationLock(+10s, 30s) = (%+v, %v), want +40s", rAdvance, err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ts := t0.Add(time.Duration(1+id) * time.Second)
+			lk, rerr := st.RenewOperationLock(ctx, "op-mono", "boot-1", ts, 30*time.Second)
+			if rerr != nil {
+				errs <- rerr
+				return
+			}
+			if lk.ExpiresAt.Before(t0.Add(40 * time.Second)) {
+				errs <- errors.New("concurrent RenewOperationLock regressed below +40s")
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	finalLock, err := st.GetOperationLock(ctx)
+	if err != nil {
+		t.Fatalf("GetOperationLock: %v", err)
+	}
+	if !finalLock.ExpiresAt.Equal(t0.Add(46 * time.Second)) {
+		t.Fatalf("final persisted ExpiresAt = %v, want %v", finalLock.ExpiresAt, t0.Add(46*time.Second))
 	}
 }

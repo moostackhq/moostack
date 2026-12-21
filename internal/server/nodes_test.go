@@ -147,7 +147,6 @@ func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
 	t.Parallel()
 	ts, _, orch, st, apiTok := newNodeTestEnv(t)
 
-	// 1. Create join token on private IP-only cluster.
 	resp, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{
 		Name: "node2",
 	})
@@ -171,7 +170,6 @@ func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
 		t.Fatalf("orchestrator join tokens = %d, want 1", len(orch.JoinTokens()))
 	}
 
-	// Listing join tokens must never expose secrets.
 	listResp, listRaw := doJSONReq(t, ts, http.MethodGet, "/api/v1/nodes/join-tokens", apiTok, nil)
 	if listResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/nodes/join-tokens = %d: %s", listResp.StatusCode, listRaw)
@@ -180,7 +178,6 @@ func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
 		t.Fatalf("GET /api/v1/nodes/join-tokens leaked secret material: %s", listRaw)
 	}
 
-	// 2. Worker fetches script using join secret.
 	scriptResp, scriptRaw := doJSONReq(t, ts, http.MethodGet, "/api/v1/nodes/join/"+created.ID+"/script", created.Bundle.JoinSecret, nil)
 	if scriptResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET join script = %d: %s", scriptResp.StatusCode, scriptRaw)
@@ -189,7 +186,6 @@ func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
 		t.Fatalf("unexpected join script:\n%s", scriptRaw)
 	}
 
-	// 3. Worker posts /prepare -> reconciles pre-join isolation and returns payload.
 	prepReq := server.PrepareNodeJoinRequest{
 		Name:           "node2",
 		PrivateAddress: "10.0.1.3",
@@ -205,13 +201,11 @@ func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
 		t.Fatalf("pre-join node isolation not reconciled; calls=%v", orch.NetpolCalls())
 	}
 
-	// Second /prepare with same token must fail (single-use bundle!).
 	dupResp, dupRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/prepare", created.Bundle.JoinSecret, prepReq)
 	if dupResp.StatusCode != http.StatusConflict {
 		t.Fatalf("second /prepare = %d (%s), want 409 Conflict", dupResp.StatusCode, dupRaw)
 	}
 
-	// 4. Simulate node2 registering in cluster, then worker calls /complete.
 	orch.PutLiveNode(model.Node{
 		Name:           "node2",
 		PrivateAddress: netip.MustParseAddr("10.0.1.3"),
@@ -224,11 +218,9 @@ func TestNodeEnrollmentFullPullFlowAndSingleUseEnforcement(t *testing.T) {
 		t.Fatalf("POST /complete = %d: %s", compResp.StatusCode, compRaw)
 	}
 
-	// Bootstrap token must be immediately revoked in the cluster.
 	if len(orch.JoinTokens()) != 0 {
 		t.Fatalf("bootstrap token not revoked after join; remaining=%v", orch.JoinTokens())
 	}
-	// Node must be persisted in SQLite with status=active.
 	rec, err := st.GetNode(t.Context(), "node2")
 	if err != nil {
 		t.Fatalf("SQLite GetNode(node2): %v", err)
@@ -245,7 +237,6 @@ func TestNodeEnrollmentRollbackOnFailAndExpiry(t *testing.T) {
 	t.Parallel()
 	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
 
-	// 1. Prepare then fail -> rolls back node isolation & deletes bootstrap token.
 	_, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node2"})
 	var created server.CreateJoinTokenResponse
 	_ = json.Unmarshal(raw, &created)
@@ -274,7 +265,6 @@ func TestNodeEnrollmentRollbackOnFailAndExpiry(t *testing.T) {
 		t.Fatalf("token status after /fail = %+v (err=%v), want failed", tokRec, err)
 	}
 
-	// 2. Expired token reconciled by background janitor.
 	_, raw2 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node3"})
 	var created2 server.CreateJoinTokenResponse
 	_ = json.Unmarshal(raw2, &created2)
@@ -299,7 +289,6 @@ func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
 	t.Parallel()
 	ts, _, orch, st, apiTok := newNodeTestEnv(t)
 
-	// Add worker node2 with a local volume.
 	orch.PutLiveNode(model.Node{
 		Name:           "node2",
 		PrivateAddress: netip.MustParseAddr("10.0.1.3"),
@@ -316,13 +305,11 @@ func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cannot drain or delete control plane.
 	cpResp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node1/drain", apiTok, server.DrainNodeRequest{ExpectedClusterRevision: 1})
 	if cpResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("drain control plane = %d, want 400", cpResp.StatusCode)
 	}
 
-	// Phase 1: Drain without lose_volumes fails with 409 node_has_volumes.
 	volResp, volRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node2/drain", apiTok, server.DrainNodeRequest{
 		ExpectedClusterRevision: 1,
 	})
@@ -330,7 +317,6 @@ func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
 		t.Fatalf("drain with local volumes = %d (%s), want 409 mentioning pvc-data", volResp.StatusCode, volRaw)
 	}
 
-	// Phase 1: Drain with lose_volumes=true succeeds and marks pending-uninstall.
 	drainResp, drainRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node2/drain", apiTok, server.DrainNodeRequest{
 		ExpectedClusterRevision: 1,
 		LoseVolumes:             true,
@@ -349,7 +335,6 @@ func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
 		t.Fatalf("SQLite node2 after drain = %+v (err=%v), want pending-uninstall", n2Rec, err)
 	}
 
-	// Phase 2 while node2 is Ready returns 409.
 	stAfterDrain, _ := st.GetClusterState(t.Context())
 	stillResp, stillRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/node2", apiTok, server.RemoveNodeRequest{
 		ExpectedClusterRevision: stAfterDrain.Revision,
@@ -358,7 +343,6 @@ func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
 		t.Fatalf("DELETE while NodeReady = %d (%s), want 409 node_still_running", stillResp.StatusCode, stillRaw)
 	}
 
-	// Simulate operator uninstalling the agent -> node2 transitions to NotReady.
 	orch.SetNodeNotReady("node2", true)
 	delResp, delRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/node2", apiTok, server.RemoveNodeRequest{
 		ExpectedClusterRevision: stAfterDrain.Revision,
@@ -376,7 +360,6 @@ func TestSafeTwoPhaseNodeRemovalAndForceRemove(t *testing.T) {
 		t.Fatalf("SQLite GetNode(node2) after delete = %v, want ErrNotFound", err)
 	}
 
-	// Force remove handles a dead/crashed VPS without prior drain.
 	orch.PutLiveNode(model.Node{
 		Name:           "node3",
 		PrivateAddress: netip.MustParseAddr("10.0.1.4"),
@@ -408,7 +391,6 @@ func TestCompleteNodeJoinDisconnectKeepsPreparedForReconcileAndConcurrentJoinsMe
 	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
 	ctx := t.Context()
 
-	// 1. Concurrent PrepareNodeJoin calls keep BOTH pending node IPs in ReconcileNodeIsolation.
 	resp1, raw1 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "w-a"})
 	if resp1.StatusCode != http.StatusCreated {
 		t.Fatalf("create token 1 = %d: %s", resp1.StatusCode, raw1)
@@ -442,7 +424,6 @@ func TestCompleteNodeJoinDisconnectKeepsPreparedForReconcileAndConcurrentJoinsMe
 		t.Errorf("second concurrent PrepareNodeJoin dropped first pending node's IP: %q", last)
 	}
 
-	// 2. Client disconnect during CompleteNodeJoin leaves the token prepared; ReconcileJoinTokens finalizes it once the node is Ready.
 	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := svc.CompleteNodeJoin(cancelCtx, jt1.ID, jt1.Bundle.JoinSecret); err == nil {
@@ -452,7 +433,6 @@ func TestCompleteNodeJoinDisconnectKeepsPreparedForReconcileAndConcurrentJoinsMe
 	if err != nil || tokAfterCancel.Status != store.JoinTokenPrepared {
 		t.Fatalf("token status after client disconnect = %v (err=%v), want prepared", tokAfterCancel.Status, err)
 	}
-	// Node finishes booting -> ReconcileJoinTokens finalizes it cleanly.
 	orch.PutLiveNode(model.Node{Name: "w-a", PrivateAddress: netip.MustParseAddr("10.0.1.20")})
 	if err := svc.ReconcileJoinTokens(ctx); err != nil {
 		t.Fatalf("ReconcileJoinTokens: %v", err)
@@ -462,7 +442,6 @@ func TestCompleteNodeJoinDisconnectKeepsPreparedForReconcileAndConcurrentJoinsMe
 		t.Fatalf("token status after ReconcileJoinTokens = %s, want used", tokFinal.Status)
 	}
 
-	// 3. Unsynced live NotReady worker (storedNode == nil) cannot bypass Phase 1 drain or volume checks.
 	orch.PutLiveNode(model.Node{Name: "unsynced", PrivateAddress: netip.MustParseAddr("10.0.1.25")})
 	orch.SetNodeNotReady("unsynced", true)
 	orch.Volumes = map[string][]string{"unsynced": {"db-vol"}}
@@ -487,7 +466,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 	ts, svc, orch, st, apiTok := newNodeTestEnv(t)
 	ctx := t.Context()
 
-	// Unprivileged /prepare cannot inject SSH target/host_key or bypass pinned private_address.
 	_, raw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{
 		Name:           "node-pinned",
 		PrivateAddress: "10.0.1.30",
@@ -495,7 +473,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 	var created server.CreateJoinTokenResponse
 	_ = json.Unmarshal(raw, &created)
 
-	// Reject mismatched pinned private_address.
 	badAddrResp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join/"+created.ID+"/prepare", created.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
 		Name:           "node-pinned",
 		PrivateAddress: "10.0.1.31",
@@ -507,7 +484,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("prepare with mismatched pinned IP = %d, want 400", badAddrResp.StatusCode)
 	}
 
-	// Valid prepare with attacker-supplied Target/HostKey ignores both fields.
 	_, raw2 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node-clean"})
 	var created2 server.CreateJoinTokenResponse
 	_ = json.Unmarshal(raw2, &created2)
@@ -531,7 +507,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("unprivileged /prepare wrote SSH fields: target=%q hostKey=%q", tokAfter.Target, tokAfter.HostKey)
 	}
 
-	// Reject cluster CIDR overlap and sub-floor memory in cli mode too.
 	_, raw3 := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{Name: "node-cidr"})
 	var created3 server.CreateJoinTokenResponse
 	_ = json.Unmarshal(raw3, &created3)
@@ -547,7 +522,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		}
 	}
 
-	// Reject invalid SSH private key in CreateJoinToken and SyncNodeSSH.
 	badKeyResp, _ := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{
 		Name:    "node-badkey",
 		HostKey: "-----BEGIN OPENSSH PRIVATE KEY-----",
@@ -556,7 +530,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("CreateJoinToken with invalid host_key = %d, want 400", badKeyResp.StatusCode)
 	}
 
-	// Concurrent unnamed PrepareNodeJoin calls allocate distinct names and reject duplicate IPs.
 	var jts [2]server.CreateJoinTokenResponse
 	for i := range jts {
 		r, b := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/join-tokens", apiTok, server.CreateJoinTokenRequest{})
@@ -587,7 +560,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("concurrent unnamed PrepareNodeJoin: names=%v errs=%v, want distinct non-empty names", names, errs)
 	}
 
-	// SSE /complete rejects bad join secret with HTTP 401 before writing 200 OK.
 	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/nodes/join/"+created2.ID+"/complete", nil)
 	sseReq.Header.Set("Authorization", "Bearer wrong-secret")
 	sseReq.Header.Set("Accept", "text/event-stream")
@@ -600,7 +572,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("SSE /complete with wrong secret = %d, want 401", sseRes.StatusCode)
 	}
 
-	// RevokeJoinToken fails closed when DeleteJoinToken fails.
 	orch.Fail("DeleteJoinToken", errors.New("api server unreachable"))
 	revResp, revRaw := doJSONReq(t, ts, http.MethodDelete, "/api/v1/nodes/join-tokens/"+created3.ID, apiTok, nil)
 	orch.Fail("DeleteJoinToken", nil)
@@ -611,7 +582,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("500 response leaked internal error: %s", revRaw)
 	}
 
-	// Revision mismatch returns aligned error code "cluster_revision_mismatch".
 	revErrResp, revErrRaw := doJSONReq(t, ts, http.MethodPost, "/api/v1/nodes/node-clean/drain", apiTok, server.DrainNodeRequest{
 		ExpectedClusterRevision: 999,
 	})
@@ -619,7 +589,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatalf("revision mismatch code = %s, want cluster_revision_mismatch", revErrRaw)
 	}
 
-	// LoadRegistryClient fails closed when only one of node.crt/node.key exists.
 	regDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(regDir, "address"), []byte("10.0.1.2:5000"), 0o600)
 	_ = os.WriteFile(filepath.Join(regDir, "ca.crt"), []byte("ca"), 0o600)
@@ -630,7 +599,6 @@ func TestPrepareNodeJoinSecurityHardeningAndConcurrentRaces(t *testing.T) {
 		t.Fatal("LoadRegistryClient succeeded with node.crt present and node.key missing, want error")
 	}
 
-	// Private-only cluster with domain set still pins private CP IP + ServerTLSCA.
 	curState, _ := st.GetClusterState(ctx)
 	curState.Domain = "private.example.test"
 	if _, err := st.PutClusterState(ctx, curState, curState.Revision); err != nil {
@@ -1553,24 +1521,32 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("ReconcileJoinTokens and explicit rollbacks respect cluster operation lock", func(t *testing.T) {
+	t.Run("ReconcileJoinTokens and explicit rollbacks respect cluster operation lock and preserve rollback intent", func(t *testing.T) {
 		ctx := t.Context()
 		_, svc, orch, st, _ := newNodeTestEnv(t)
 
-		tokExp, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-lock-exp"})
-		if err != nil {
-			t.Fatal(err)
+		prepareLive := func(name, ip string, ready bool) server.CreateJoinTokenResponse {
+			t.Helper()
+			tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: name})
+			if err != nil {
+				t.Fatalf("CreateJoinToken(%s): %v", name, err)
+			}
+			if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+				PrivateAddress: ip, Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			}); err != nil {
+				t.Fatalf("PrepareNodeJoin(%s): %v", name, err)
+			}
+			orch.PutLiveNode(model.Node{
+				Name: name, PrivateAddress: netip.MustParseAddr(ip),
+				Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			})
+			if !ready {
+				orch.SetNodeNotReady(name, true)
+			}
+			return tok
 		}
-		if _, err := svc.PrepareNodeJoin(ctx, tokExp.ID, tokExp.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
-			PrivateAddress: "10.0.1.81", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		orch.PutLiveNode(model.Node{
-			Name: "worker-lock-exp", PrivateAddress: netip.MustParseAddr("10.0.1.81"),
-			Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
-		})
-		orch.SetNodeNotReady("worker-lock-exp", true)
+
+		tokExp := prepareLive("worker-lock-exp", "10.0.1.81", false)
 		rec, err := st.GetJoinToken(ctx, tokExp.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -1579,6 +1555,8 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 		if err := st.UpdateJoinToken(ctx, rec); err != nil {
 			t.Fatal(err)
 		}
+		tokFail := prepareLive("worker-lock-fail", "10.0.1.82", true)
+		tokRev := prepareLive("worker-lock-rev", "10.0.1.83", true)
 
 		lockHeld := make(chan struct{})
 		releaseLock := make(chan struct{})
@@ -1598,15 +1576,20 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 		if err := svc.ReconcileJoinTokens(ctx); !errors.Is(err, store.ErrLockHeld) {
 			t.Fatalf("ReconcileJoinTokens while cluster.remove holds lock = %v, want ErrLockHeld", err)
 		}
-		if err := svc.RevokeJoinToken(ctx, tokExp.ID); !errors.Is(err, store.ErrLockHeld) {
-			t.Fatalf("RevokeJoinToken while cluster.remove holds lock = %v, want ErrLockHeld", err)
+		if _, err := svc.CompleteNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret); !errors.Is(err, store.ErrLockHeld) {
+			t.Fatalf("CompleteNodeJoin while cluster.remove holds lock = %v, want ErrLockHeld", err)
 		}
-		if err := svc.FailNodeJoin(ctx, tokExp.ID, tokExp.Bundle.JoinSecret, "failed"); !errors.Is(err, store.ErrLockHeld) {
+		if err := svc.FailNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret, "install failed"); !errors.Is(err, store.ErrLockHeld) {
 			t.Fatalf("FailNodeJoin while cluster.remove holds lock = %v, want ErrLockHeld", err)
 		}
+		if err := svc.RevokeJoinToken(ctx, tokRev.ID); !errors.Is(err, store.ErrLockHeld) {
+			t.Fatalf("RevokeJoinToken while cluster.remove holds lock = %v, want ErrLockHeld", err)
+		}
 		liveNodes, _ := orch.Nodes(ctx)
-		if !slices.ContainsFunc(liveNodes, func(n model.NodeState) bool { return n.Name == "worker-lock-exp" }) {
-			t.Fatalf("worker-lock-exp was deleted while cluster.remove held the lock: %+v", liveNodes)
+		for _, want := range []string{"worker-lock-exp", "worker-lock-fail", "worker-lock-rev"} {
+			if !slices.ContainsFunc(liveNodes, func(n model.NodeState) bool { return n.Name == want }) {
+				t.Fatalf("%s was deleted while cluster.remove held the lock: %+v", want, liveNodes)
+			}
 		}
 
 		close(releaseLock)
@@ -1614,16 +1597,114 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 			t.Fatalf("HoldClusterLock: %v", err)
 		}
 
+		if _, err := svc.CompleteNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("CompleteNodeJoin after contended FailNodeJoin = %v, want ErrConflict", err)
+		}
+		if _, err := svc.CompleteNodeJoin(ctx, tokRev.ID, tokRev.Bundle.JoinSecret); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("CompleteNodeJoin after contended RevokeJoinToken = %v, want ErrConflict", err)
+		}
 		if err := svc.ReconcileJoinTokens(ctx); err != nil {
 			t.Fatalf("ReconcileJoinTokens after lock release: %v", err)
 		}
 		liveNodes, _ = orch.Nodes(ctx)
-		if slices.ContainsFunc(liveNodes, func(n model.NodeState) bool { return n.Name == "worker-lock-exp" }) {
-			t.Fatalf("worker-lock-exp was not cleaned up after lock release: %+v", liveNodes)
+		for _, unwanted := range []string{"worker-lock-exp", "worker-lock-fail", "worker-lock-rev"} {
+			if slices.ContainsFunc(liveNodes, func(n model.NodeState) bool { return n.Name == unwanted }) {
+				t.Fatalf("%s was not cleaned up after lock release: %+v", unwanted, liveNodes)
+			}
+			if _, gerr := st.GetNode(ctx, unwanted); !errors.Is(gerr, store.ErrNotFound) {
+				t.Fatalf("%s was registered in store after rollback: err=%v", unwanted, gerr)
+			}
 		}
-		after, _ := st.GetJoinToken(ctx, tokExp.ID)
-		if after.Status != store.JoinTokenExpired {
-			t.Fatalf("token status after lock release = %q, want expired", after.Status)
+		if after, _ := st.GetJoinToken(ctx, tokExp.ID); after.Status != store.JoinTokenExpired {
+			t.Fatalf("expired token status after lock release = %q, want expired", after.Status)
+		}
+		if after, _ := st.GetJoinToken(ctx, tokFail.ID); after.Status != store.JoinTokenFailed {
+			t.Fatalf("contended failed token status after lock release = %q, want failed", after.Status)
+		}
+		if after, _ := st.GetJoinToken(ctx, tokRev.ID); after.Status != store.JoinTokenRevoked {
+			t.Fatalf("contended revoked token status after lock release = %q, want revoked", after.Status)
+		}
+	})
+
+	t.Run("contended FailNodeJoin and RevokeJoinToken survive server restart without registering worker", func(t *testing.T) {
+		ctx := t.Context()
+		orch := &orchestratortest.Fake{}
+		orch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		st, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		svc := server.NewServiceWithBootID(orch, st, "boot-contend-restart-1")
+		prepareReady := func(name, ip string) server.CreateJoinTokenResponse {
+			t.Helper()
+			tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: name})
+			if err != nil {
+				t.Fatalf("CreateJoinToken(%s): %v", name, err)
+			}
+			if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+				PrivateAddress: ip, Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			}); err != nil {
+				t.Fatalf("PrepareNodeJoin(%s): %v", name, err)
+			}
+			orch.PutLiveNode(model.Node{
+				Name: name, PrivateAddress: netip.MustParseAddr(ip),
+				Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			})
+			return tok
+		}
+
+		tokFail := prepareReady("worker-cr-fail", "10.0.1.91")
+		tokRev := prepareReady("worker-cr-rev", "10.0.1.92")
+
+		lockHeld := make(chan struct{})
+		releaseLock := make(chan struct{})
+		holdDone := make(chan error, 1)
+		go func() {
+			holdDone <- svc.HoldClusterLock(ctx, "cluster.remove", func(holdCtx context.Context, _ string) error {
+				close(lockHeld)
+				select {
+				case <-releaseLock:
+				case <-holdCtx.Done():
+				}
+				return nil
+			})
+		}()
+		<-lockHeld
+
+		if err := svc.FailNodeJoin(ctx, tokFail.ID, tokFail.Bundle.JoinSecret, "install failed"); !errors.Is(err, store.ErrLockHeld) {
+			t.Fatalf("FailNodeJoin under lock = %v, want ErrLockHeld", err)
+		}
+		if err := svc.RevokeJoinToken(ctx, tokRev.ID); !errors.Is(err, store.ErrLockHeld) {
+			t.Fatalf("RevokeJoinToken under lock = %v, want ErrLockHeld", err)
+		}
+
+		close(releaseLock)
+		if err := <-holdDone; err != nil {
+			t.Fatalf("HoldClusterLock: %v", err)
+		}
+		svc.Shutdown(context.Background())
+
+		restarted := server.NewServiceWithBootID(orch, st, "boot-contend-restart-2")
+		defer restarted.Shutdown(context.Background())
+		if err := restarted.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens after restart: %v", err)
+		}
+		if got, _ := st.GetJoinToken(ctx, tokFail.ID); got.Status != store.JoinTokenFailed {
+			t.Fatalf("contended failed token after restart = %q, want failed", got.Status)
+		}
+		if got, _ := st.GetJoinToken(ctx, tokRev.ID); got.Status != store.JoinTokenRevoked {
+			t.Fatalf("contended revoked token after restart = %q, want revoked", got.Status)
+		}
+		for _, name := range []string{"worker-cr-fail", "worker-cr-rev"} {
+			if _, gerr := st.GetNode(ctx, name); !errors.Is(gerr, store.ErrNotFound) {
+				t.Fatalf("%s registered after restart despite contended rollback: err=%v", name, gerr)
+			}
 		}
 	})
 
@@ -1821,14 +1902,283 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 		}
 	})
 
+	t.Run("PrepareNodeJoin UpdateJoinToken failure with failed isolation rollback stays non-terminal for reconciliation retry", func(t *testing.T) {
+		ctx := t.Context()
+		baseOrch := &orchestratortest.Fake{}
+		baseOrch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		orch := &selectiveIsolationFailOrch{Fake: baseOrch, failCall: 2, failErr: errors.New("netpol rollback failed")}
+		baseSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseSt.Close()
+
+		fst := &failingUpdateJoinTokenStore{Store: baseSt, failPreparedOnly: true, failErr: errors.New("prepare write failed")}
+		svc := server.NewServiceWithBootID(orch, fst, "boot-prep-iso-rollback-fail")
+		defer svc.Shutdown(context.Background())
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-prep-iso-fail"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			PrivateAddress: "10.0.1.89", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		}); err == nil {
+			t.Fatal("PrepareNodeJoin = nil despite UpdateJoinToken failure")
+		}
+		mid, err := baseSt.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mid.Status.Terminal() {
+			t.Fatalf("token marked terminal %q despite failed isolation rollback", mid.Status)
+		}
+		if mid.BundleFetchedAt == nil || mid.Error == "" {
+			t.Fatalf("expected non-terminal rollback intent with BundleFetchedAt and Error, got %+v", mid)
+		}
+
+		callsBefore := len(baseOrch.NetpolCalls())
+		restarted := server.NewServiceWithBootID(orch, baseSt, "boot-prep-iso-restarted")
+		defer restarted.Shutdown(context.Background())
+		if err := restarted.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens after restart: %v", err)
+		}
+		callsAfter := baseOrch.NetpolCalls()
+		if len(callsAfter) <= callsBefore || callsAfter[len(callsAfter)-1] != "add= leave=" {
+			t.Fatalf("ReconcileJoinTokens did not retry isolation cleanup: before=%d calls=%v", callsBefore, callsAfter)
+		}
+		after, err := baseSt.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Status != store.JoinTokenFailed {
+			t.Fatalf("token status after isolation retry = %q, want failed", after.Status)
+		}
+	})
+
+	t.Run("PrepareNodeJoin isolation failure with failed rollback stays non-terminal for reconciliation retry", func(t *testing.T) {
+		ctx := t.Context()
+		baseOrch := &orchestratortest.Fake{}
+		baseOrch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		orch := &selectiveIsolationFailOrch{Fake: baseOrch, failUntil: 2, failErr: errors.New("apiserver unavailable")}
+		baseSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseSt.Close()
+
+		svc := server.NewServiceWithBootID(orch, baseSt, "boot-prep-iso-first-fail")
+		defer svc.Shutdown(context.Background())
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-prep-iso-first"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			PrivateAddress: "10.0.1.90", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		}); err == nil {
+			t.Fatal("PrepareNodeJoin = nil despite ReconcileNodeIsolation failure")
+		}
+		mid, err := baseSt.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mid.Status.Terminal() {
+			t.Fatalf("token marked terminal %q despite failed isolation rollback", mid.Status)
+		}
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens after isolation recovery: %v", err)
+		}
+		if calls := baseOrch.NetpolCalls(); len(calls) == 0 || calls[len(calls)-1] != "add= leave=" {
+			t.Fatalf("ReconcileJoinTokens did not run isolation cleanup: calls=%v", calls)
+		}
+		after, err := baseSt.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Status != store.JoinTokenFailed {
+			t.Fatalf("token status after retry = %q, want failed", after.Status)
+		}
+	})
+
+	t.Run("PrepareNodeJoin total SQLite outage and restart unblocks replacement and reconciles stale policy", func(t *testing.T) {
+		ctx := t.Context()
+		baseOrch := &orchestratortest.Fake{}
+		baseOrch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		baseSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseSt.Close()
+
+		fst := &outageJoinTokenStore{Store: baseSt, failPreparedUpdateAndFollowingReads: true}
+		svc := server.NewServiceWithBootID(baseOrch, fst, "boot-prep-outage-1")
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-prep-outage", PrivateAddress: "10.0.1.93"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			PrivateAddress: "10.0.1.93", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		}); err == nil {
+			t.Fatal("PrepareNodeJoin = nil during total SQLite outage, want error")
+		}
+
+		fst.mu.Lock()
+		fst.outageActive = false
+		fst.failPreparedUpdateAndFollowingReads = false
+		fst.mu.Unlock()
+		svc.Shutdown(context.Background())
+
+		restarted := server.NewServiceWithBootID(baseOrch, baseSt, "boot-prep-outage-2")
+		defer restarted.Shutdown(context.Background())
+
+		if _, err := restarted.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-prep-outage", PrivateAddress: "10.0.1.93"}); err != nil {
+			t.Fatalf("replacement CreateJoinToken blocked by orphaned prep token: %v", err)
+		}
+		callsBefore := len(baseOrch.NetpolCalls())
+		if err := restarted.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens on orphaned prep token after restart: %v", err)
+		}
+		if calls := baseOrch.NetpolCalls(); len(calls) <= callsBefore || calls[len(calls)-1] != "add= leave=" {
+			t.Fatalf("ReconcileJoinTokens did not clean up stale policy after restart: calls=%v", calls)
+		}
+		got, err := baseSt.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != store.JoinTokenFailed {
+			t.Fatalf("orphaned prep token status after restart reconcile = %q, want failed", got.Status)
+		}
+	})
+
+	t.Run("FailNodeJoin with interrupted-prep sentinel rolls back prepared token", func(t *testing.T) {
+		ctx := t.Context()
+		_, svc, orch, st, _ := newNodeTestEnv(t)
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-sentinel"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+			PrivateAddress: "10.0.1.94", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		orch.PutLiveNode(model.Node{
+			Name: "worker-sentinel", PrivateAddress: netip.MustParseAddr("10.0.1.94"),
+			Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		if err := svc.FailNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, "join preparation interrupted"); err != nil {
+			t.Fatalf("FailNodeJoin(sentinel): %v", err)
+		}
+		got, err := st.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != store.JoinTokenFailed {
+			t.Fatalf("token status = %q, want failed", got.Status)
+		}
+		liveNodes, _ := orch.Nodes(ctx)
+		if slices.ContainsFunc(liveNodes, func(n model.NodeState) bool { return n.Name == "worker-sentinel" }) {
+			t.Fatalf("worker-sentinel survived FailNodeJoin with sentinel reason: %+v", liveNodes)
+		}
+	})
+
+	t.Run("stale orphanedPrep snapshot with transient GetJoinToken error does not poison prepared token", func(t *testing.T) {
+		ctx := t.Context()
+		baseOrch := &orchestratortest.Fake{}
+		baseOrch.PutLiveNode(model.Node{
+			Name: "node1", ControlPlane: true,
+			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
+			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		baseSt, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer baseSt.Close()
+
+		isoEntered := make(chan struct{})
+		releaseIso := make(chan struct{})
+		orch := &blockingIsolationOrch{Fake: baseOrch, entered: isoEntered, release: releaseIso}
+		pst := &stalePrepRaceStore{Store: baseSt, listPaused: make(chan struct{}), listResume: make(chan struct{})}
+		svc := server.NewServiceWithBootID(orch, pst, "boot-stale-orphaned-prep")
+		defer svc.Shutdown(context.Background())
+
+		tok, err := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: "worker-stale-prep"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		prepDone := make(chan error, 1)
+		go func() {
+			_, perr := svc.PrepareNodeJoin(ctx, tok.ID, tok.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+				PrivateAddress: "10.0.1.96", Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+			})
+			prepDone <- perr
+		}()
+		<-isoEntered
+
+		pst.mu.Lock()
+		pst.pauseNextList = true
+		pst.mu.Unlock()
+		recDone := make(chan error, 1)
+		go func() {
+			recDone <- svc.ReconcileJoinTokens(ctx)
+		}()
+		<-pst.listPaused
+
+		close(releaseIso)
+		if err := <-prepDone; err != nil {
+			t.Fatalf("PrepareNodeJoin: %v", err)
+		}
+
+		pst.mu.Lock()
+		pst.failGetCount = 2
+		pst.mu.Unlock()
+		close(pst.listResume)
+		_ = <-recDone
+
+		baseOrch.PutLiveNode(model.Node{
+			Name: "worker-stale-prep", PrivateAddress: netip.MustParseAddr("10.0.1.96"),
+			Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+		})
+		if err := svc.ReconcileJoinTokens(ctx); err != nil {
+			t.Fatalf("ReconcileJoinTokens after recovery: %v", err)
+		}
+		got, err := baseSt.GetJoinToken(ctx, tok.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != store.JoinTokenUsed {
+			t.Fatalf("healthy prepared token poisoned: status=%q err=%q, want used", got.Status, got.Error)
+		}
+		if _, err := baseSt.GetNode(ctx, "worker-stale-prep"); err != nil {
+			t.Fatalf("healthy prepared worker not registered: %v", err)
+		}
+	})
+
 	t.Run("seeded state-machine over join token rollbacks, faults, and cluster lock contention", func(t *testing.T) {
 		ctx := t.Context()
-		const seed uint64 = 2026122101
+		const seed uint64 = 2026122199
 		rng := rand.New(rand.NewPCG(seed, seed^0x3c3c))
 		t.Logf("seed=%d", seed)
 
-		orch := &orchestratortest.Fake{}
-		orch.PutLiveNode(model.Node{
+		baseOrch := &orchestratortest.Fake{}
+		baseOrch.PutLiveNode(model.Node{
 			Name: "node1", ControlPlane: true,
 			PrivateAddress: netip.MustParseAddr("10.0.0.1"), PublicAddress: netip.MustParseAddr("203.0.113.10"),
 			Interface: "eth0", Architecture: "amd64", MemoryMiB: 2048,
@@ -1840,8 +2190,23 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 		defer baseSt.Close()
 
 		fst := &failingUpdateJoinTokenStore{Store: baseSt}
-		svc := server.NewServiceWithBootID(orch, fst, "boot-jt-sm")
-		defer svc.Shutdown(context.Background())
+		svc := server.NewServiceWithBootID(baseOrch, fst, "boot-jt-sm")
+		var releaseLock chan struct{}
+		var holdDone chan error
+		releaseHeldLock := func() {
+			if releaseLock != nil {
+				close(releaseLock)
+				if err := <-holdDone; err != nil {
+					t.Fatalf("HoldClusterLock: %v", err)
+				}
+				releaseLock = nil
+				holdDone = nil
+			}
+		}
+		defer func() {
+			releaseHeldLock()
+			svc.Shutdown(context.Background())
+		}()
 
 		type modelTok struct {
 			id      string
@@ -1865,41 +2230,71 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("PrepareNodeJoin(%s): %v", name, err)
 			}
-			orch.PutLiveNode(model.Node{
+			baseOrch.PutLiveNode(model.Node{
 				Name: name, PrivateAddress: netip.MustParseAddr(ip),
 				Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
 			})
 			tokens = append(tokens, &modelTok{id: created.ID, secret: created.Bundle.JoinSecret, name: name, ip: ip})
 		}
 
-		for step := range 36 {
+		nextDyn := 0
+		for step := range 80 {
 			tok := tokens[rng.IntN(len(tokens))]
-			switch rng.IntN(8) {
+			switch rng.IntN(9) {
 			case 0:
 				fst.mu.Lock()
+				fst.failPreparedOnly = false
 				fst.failTerminalOnly = rng.IntN(2) == 0
 				fst.failErr = errors.New("injected store write fault")
 				fst.mu.Unlock()
 			case 1:
 				fst.mu.Lock()
 				fst.failErr = nil
+				fst.failPreparedOnly = false
 				fst.mu.Unlock()
-				orch.Fail("DeleteNode", nil)
-				orch.Fail("DeleteJoinToken", nil)
+				baseOrch.Fail("DeleteNode", nil)
+				baseOrch.Fail("DeleteJoinToken", nil)
+				baseOrch.Fail("ReconcileNodeIsolation", nil)
 			case 2:
-				orch.Fail("DeleteNode", errors.New("injected delete node fault"))
+				if rng.IntN(2) == 0 {
+					baseOrch.Fail("DeleteNode", errors.New("injected delete node fault"))
+				} else {
+					baseOrch.Fail("ReconcileNodeIsolation", errors.New("injected netpol fault"))
+				}
 			case 3:
 				if !tok.used {
-					tok.revoked = true
+					if rec, gerr := baseSt.GetJoinToken(ctx, tok.id); gerr == nil && !rec.Status.Terminal() {
+						tok.revoked = true
+					}
 				}
+				nodesBefore, _ := baseOrch.Nodes(ctx)
 				_ = svc.RevokeJoinToken(ctx, tok.id)
+				if releaseLock != nil {
+					if nodesAfter, _ := baseOrch.Nodes(ctx); len(nodesAfter) != len(nodesBefore) {
+						t.Fatalf("step %d: RevokeJoinToken mutated live nodes while lock held", step)
+					}
+				}
 			case 4:
 				if !tok.used && !tok.revoked {
-					tok.failed = true
+					if rec, gerr := baseSt.GetJoinToken(ctx, tok.id); gerr == nil && !rec.Status.Terminal() {
+						tok.failed = true
+					}
 				}
+				nodesBefore, _ := baseOrch.Nodes(ctx)
 				_ = svc.FailNodeJoin(ctx, tok.id, tok.secret, "join failed")
+				if releaseLock != nil {
+					if nodesAfter, _ := baseOrch.Nodes(ctx); len(nodesAfter) != len(nodesBefore) {
+						t.Fatalf("step %d: FailNodeJoin mutated live nodes while lock held", step)
+					}
+				}
 			case 5:
-				_ = svc.ReconcileJoinTokens(ctx)
+				nodesBefore, _ := baseOrch.Nodes(ctx)
+				recErr := svc.ReconcileJoinTokens(ctx)
+				if releaseLock != nil {
+					if nodesAfter, _ := baseOrch.Nodes(ctx); len(nodesAfter) != len(nodesBefore) {
+						t.Fatalf("step %d: ReconcileJoinTokens mutated live nodes while lock held (%d -> %d, err=%v)", step, len(nodesBefore), len(nodesAfter), recErr)
+					}
+				}
 				for _, mt := range tokens {
 					if !mt.revoked && !mt.failed {
 						if rec, gerr := baseSt.GetJoinToken(ctx, mt.id); gerr == nil && rec.Status == store.JoinTokenUsed {
@@ -1910,38 +2305,40 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 					}
 				}
 			case 6:
-				lockHeld := make(chan struct{})
-				releaseLock := make(chan struct{})
-				holdDone := make(chan error, 1)
-				go func() {
-					holdDone <- svc.HoldClusterLock(ctx, "cluster.remove", func(holdCtx context.Context, _ string) error {
-						close(lockHeld)
-						select {
-						case <-releaseLock:
-						case <-holdCtx.Done():
-						}
-						return nil
-					})
-				}()
-				<-lockHeld
-				nodesBefore, _ := orch.Nodes(ctx)
-				recErr := svc.ReconcileJoinTokens(ctx)
-				nodesAfter, _ := orch.Nodes(ctx)
-				if len(nodesAfter) != len(nodesBefore) {
-					close(releaseLock)
-					<-holdDone
-					t.Fatalf("step %d: ReconcileJoinTokens mutated live nodes while cluster.remove held lock (%d -> %d, err=%v)", step, len(nodesBefore), len(nodesAfter), recErr)
-				}
-				close(releaseLock)
-				if err := <-holdDone; err != nil {
-					t.Fatalf("step %d: HoldClusterLock: %v", step, err)
+				if releaseLock == nil {
+					lockHeld := make(chan struct{})
+					releaseLock = make(chan struct{})
+					holdDone = make(chan error, 1)
+					rel := releaseLock
+					go func() {
+						holdDone <- svc.HoldClusterLock(ctx, "cluster.remove", func(holdCtx context.Context, _ string) error {
+							close(lockHeld)
+							select {
+							case <-rel:
+							case <-holdCtx.Done():
+							}
+							return nil
+						})
+					}()
+					<-lockHeld
+				} else {
+					releaseHeldLock()
 				}
 			case 7:
+				if releaseLock != nil {
+					break
+				}
 				allDurable := true
 				for _, mt := range tokens {
-					if mt.revoked || mt.failed {
+					if mt.revoked {
 						rec, gerr := baseSt.GetJoinToken(ctx, mt.id)
-						if gerr != nil || (rec.Error == "" && rec.RevokedAt == nil && !rec.Status.Terminal()) {
+						if gerr != nil || (rec.RevokedAt == nil && !rec.Status.Terminal()) {
+							allDurable = false
+							break
+						}
+					} else if mt.failed {
+						rec, gerr := baseSt.GetJoinToken(ctx, mt.id)
+						if gerr != nil || (rec.Error == "" && rec.RevokedAt == nil && !rec.Status.Terminal() && !(rec.Status == store.JoinTokenPending && rec.BundleFetchedAt != nil)) {
 							allDurable = false
 							break
 						}
@@ -1949,7 +2346,39 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 				}
 				if allDurable {
 					svc.Shutdown(context.Background())
-					svc = server.NewServiceWithBootID(orch, fst, fmt.Sprintf("boot-jt-sm-%d", step))
+					svc = server.NewServiceWithBootID(baseOrch, fst, fmt.Sprintf("boot-jt-sm-%d", step))
+				}
+			case 8:
+				if releaseLock != nil || nextDyn >= 4 {
+					break
+				}
+				name := fmt.Sprintf("worker-dyn-%d", nextDyn)
+				ip := fmt.Sprintf("10.0.3.%d", 10+nextDyn)
+				nextDyn++
+				created, cerr := svc.CreateJoinToken(ctx, server.CreateJoinTokenRequest{Name: name})
+				if cerr != nil {
+					break
+				}
+				fst.mu.Lock()
+				prevErr := fst.failErr
+				prevPrep := fst.failPreparedOnly
+				fst.failPreparedOnly = true
+				fst.failErr = errors.New("injected prepare write failure")
+				fst.mu.Unlock()
+				baseOrch.Fail("ReconcileNodeIsolation", errors.New("injected rollback netpol failure"))
+				_, perr := svc.PrepareNodeJoin(ctx, created.ID, created.Bundle.JoinSecret, server.PrepareNodeJoinRequest{
+					PrivateAddress: ip, Interface: "enp0s5", Architecture: "amd64", MemoryMiB: 2048,
+				})
+				fst.mu.Lock()
+				fst.failErr = prevErr
+				fst.failPreparedOnly = prevPrep
+				fst.mu.Unlock()
+				if perr != nil {
+					rec, gerr := baseSt.GetJoinToken(ctx, created.ID)
+					if gerr == nil && rec.Status.Terminal() {
+						t.Fatalf("step %d: failed PrepareNodeJoin with failing isolation marked token terminal %q", step, rec.Status)
+					}
+					tokens = append(tokens, &modelTok{id: created.ID, secret: created.Bundle.JoinSecret, name: name, ip: ip, failed: true})
 				}
 			}
 			for _, mt := range tokens {
@@ -1965,11 +2394,14 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 			}
 		}
 
+		releaseHeldLock()
 		fst.mu.Lock()
 		fst.failErr = nil
+		fst.failPreparedOnly = false
 		fst.mu.Unlock()
-		orch.Fail("DeleteNode", nil)
-		orch.Fail("DeleteJoinToken", nil)
+		baseOrch.Fail("DeleteNode", nil)
+		baseOrch.Fail("DeleteJoinToken", nil)
+		baseOrch.Fail("ReconcileNodeIsolation", nil)
 		if err := svc.ReconcileJoinTokens(ctx); err != nil {
 			t.Fatalf("final ReconcileJoinTokens: %v", err)
 		}
@@ -1978,6 +2410,11 @@ func TestFailedWorkerCleanupRetriesOnReconciliation(t *testing.T) {
 				rec, _ := baseSt.GetJoinToken(ctx, mt.id)
 				if rec.Status != store.JoinTokenRevoked {
 					t.Fatalf("revoked token %s final status = %q, want revoked", mt.id, rec.Status)
+				}
+			} else if mt.failed {
+				rec, _ := baseSt.GetJoinToken(ctx, mt.id)
+				if rec.Status != store.JoinTokenFailed {
+					t.Fatalf("failed token %s final status = %q, want failed", mt.id, rec.Status)
 				}
 			}
 		}
@@ -2131,4 +2568,113 @@ func (o *cancelOnDeleteJoinTokenOrch) DeleteJoinToken(ctx context.Context, id st
 		return context.DeadlineExceeded
 	}
 	return o.Fake.DeleteJoinToken(ctx, id)
+}
+
+type selectiveIsolationFailOrch struct {
+	*orchestratortest.Fake
+	mu        sync.Mutex
+	calls     int
+	failCall  int
+	failUntil int
+	failErr   error
+}
+
+func (o *selectiveIsolationFailOrch) ReconcileNodeIsolation(ctx context.Context, pending []model.Node, leaving string) error {
+	o.mu.Lock()
+	o.calls++
+	n := o.calls
+	fail := (o.failCall > 0 && n == o.failCall) || (o.failUntil > 0 && n <= o.failUntil)
+	err := o.failErr
+	o.mu.Unlock()
+	if fail {
+		return err
+	}
+	return o.Fake.ReconcileNodeIsolation(ctx, pending, leaving)
+}
+
+type outageJoinTokenStore struct {
+	store.Store
+	mu                                  sync.Mutex
+	failPreparedUpdateAndFollowingReads bool
+	outageActive                        bool
+}
+
+func (s *outageJoinTokenStore) UpdateJoinToken(ctx context.Context, tok store.JoinTokenRecord) error {
+	s.mu.Lock()
+	if s.failPreparedUpdateAndFollowingReads && tok.Status == store.JoinTokenPrepared {
+		s.outageActive = true
+		s.mu.Unlock()
+		return errors.New("sqlite write outage")
+	}
+	active := s.outageActive
+	s.mu.Unlock()
+	if active {
+		return errors.New("sqlite write outage")
+	}
+	return s.Store.UpdateJoinToken(ctx, tok)
+}
+
+func (s *outageJoinTokenStore) GetJoinToken(ctx context.Context, id string) (store.JoinTokenRecord, error) {
+	s.mu.Lock()
+	active := s.outageActive
+	s.mu.Unlock()
+	if active {
+		return store.JoinTokenRecord{}, errors.New("sqlite read outage")
+	}
+	return s.Store.GetJoinToken(ctx, id)
+}
+
+type blockingIsolationOrch struct {
+	*orchestratortest.Fake
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (o *blockingIsolationOrch) ReconcileNodeIsolation(ctx context.Context, pending []model.Node, leaving string) error {
+	if len(pending) > 0 {
+		o.once.Do(func() {
+			close(o.entered)
+			select {
+			case <-o.release:
+			case <-ctx.Done():
+			}
+		})
+	}
+	return o.Fake.ReconcileNodeIsolation(ctx, pending, leaving)
+}
+
+type stalePrepRaceStore struct {
+	store.Store
+	mu            sync.Mutex
+	pauseNextList bool
+	listPaused    chan struct{}
+	listResume    chan struct{}
+	failGetCount  int
+}
+
+func (s *stalePrepRaceStore) ListJoinTokens(ctx context.Context) ([]store.JoinTokenRecord, error) {
+	toks, err := s.Store.ListJoinTokens(ctx)
+	s.mu.Lock()
+	pause := s.pauseNextList
+	s.pauseNextList = false
+	s.mu.Unlock()
+	if pause {
+		close(s.listPaused)
+		<-s.listResume
+	}
+	return toks, err
+}
+
+func (s *stalePrepRaceStore) GetJoinToken(ctx context.Context, id string) (store.JoinTokenRecord, error) {
+	s.mu.Lock()
+	fail := s.failGetCount > 0
+	if fail {
+		s.failGetCount--
+	}
+	s.mu.Unlock()
+	if fail {
+		return store.JoinTokenRecord{}, errors.New("transient GetJoinToken error")
+	}
+	return s.Store.GetJoinToken(ctx, id)
 }

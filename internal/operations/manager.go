@@ -23,6 +23,7 @@ const (
 	defaultHeartbeatInterval = 10 * time.Second
 	finishStoreTimeout       = 10 * time.Second
 	flushPassTimeout         = 5 * time.Second
+	minFlushEntryTimeout     = 250 * time.Millisecond
 	callFlushTimeout         = 2 * time.Second
 	maxSubscribers           = 64
 	maxPendingFinalizations  = 64
@@ -47,6 +48,7 @@ func OperationID(ctx context.Context) string {
 type activeOperation struct {
 	lostCh          <-chan struct{}
 	loseLock        func()
+	renewSem        chan struct{}
 	mu              sync.Mutex
 	latestExpiresAt time.Time
 	renewed         chan struct{}
@@ -56,6 +58,7 @@ func newActiveOperation(expiresAt time.Time, lostCh <-chan struct{}, loseLock fu
 	return &activeOperation{
 		lostCh:          lostCh,
 		loseLock:        loseLock,
+		renewSem:        make(chan struct{}, 1),
 		latestExpiresAt: expiresAt,
 		renewed:         make(chan struct{}, 1),
 	}
@@ -119,7 +122,33 @@ func (m *Manager) ConfirmOperationLock(ctx context.Context, opID string) error {
 
 	callCtx, cancelCall := context.WithCancel(ctx)
 	stopBase := context.AfterFunc(m.baseCtx, cancelCall)
+	select {
+	case active.renewSem <- struct{}{}:
+	case <-active.lostCh:
+		stopBase()
+		cancelCall()
+		return store.ErrLockNotOwned
+	case <-callCtx.Done():
+		stopBase()
+		cancelCall()
+		if m.baseCtx.Err() != nil {
+			return ErrManagerClosed
+		}
+		return context.Cause(callCtx)
+	}
+	if active.isLost() {
+		<-active.renewSem
+		stopBase()
+		cancelCall()
+		return store.ErrLockNotOwned
+	}
 	updated, err := m.store.RenewOperationLock(callCtx, opID, m.bootID, m.now(), m.leaseTTL)
+	if err == nil {
+		active.recordRenewal(updated.ExpiresAt)
+	} else if errors.Is(err, store.ErrLockNotOwned) {
+		active.loseLock()
+	}
+	<-active.renewSem
 	stopBase()
 	cancelCall()
 	if m.baseCtx.Err() != nil {
@@ -127,12 +156,10 @@ func (m *Manager) ConfirmOperationLock(ctx context.Context, opID string) error {
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrLockNotOwned) {
-			active.loseLock()
 			return store.ErrLockNotOwned
 		}
 		return err
 	}
-	active.recordRenewal(updated.ExpiresAt)
 	m.activeMu.Lock()
 	cur, still := m.active[opID]
 	m.activeMu.Unlock()
@@ -215,6 +242,9 @@ type Manager struct {
 
 	pendingMu        sync.Mutex
 	flushSem         chan struct{}
+	hasFlushCursor   bool
+	flushAfterAt     time.Time
+	flushAfterID     string
 	pending          map[string]pendingFinalization
 	finalizerRunning bool
 
@@ -687,14 +717,43 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 
 	passCtx, cancelPass := context.WithTimeout(ctx, flushPassTimeout)
 	defer cancelPass()
+	passDeadline, _ := passCtx.Deadline()
 
+	start := 0
+	if m.hasFlushCursor {
+		for idx, p := range snapshot {
+			if p.at.After(m.flushAfterAt) || (p.at.Equal(m.flushAfterAt) && p.id > m.flushAfterID) {
+				start = idx
+				break
+			}
+		}
+	}
+	attempted := 0
+	var lastAttempted pendingFinalization
 	progressed := false
-	for _, p := range snapshot {
+	for i := range len(snapshot) {
 		if passCtx.Err() != nil {
 			break
 		}
-		err := m.store.FinishOperation(passCtx, p.id, m.bootID, p.status, p.opErr, p.stages, p.at)
+		remTime := time.Until(passDeadline)
+		if remTime <= 0 {
+			break
+		}
+		p := snapshot[(start+i)%len(snapshot)]
+		attempted++
+		lastAttempted = p
+		remainingEntries := len(snapshot) - i
+		entryBudget := remTime / time.Duration(remainingEntries)
+		if remainingEntries > 1 {
+			minBudget := min(remTime, minFlushEntryTimeout)
+			if entryBudget < minBudget {
+				entryBudget = minBudget
+			}
+		}
+		entryCtx, cancelEntry := context.WithTimeout(passCtx, entryBudget)
+		err := m.store.FinishOperation(entryCtx, p.id, m.bootID, p.status, p.opErr, p.stages, p.at)
 		if err == nil || errors.Is(err, store.ErrOperationNotRunning) || errors.Is(err, store.ErrNotFound) {
+			cancelEntry()
 			m.pendingMu.Lock()
 			delete(m.pending, p.id)
 			m.pendingMu.Unlock()
@@ -702,16 +761,25 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 			m.broadcast(p.id)
 			continue
 		}
+		if entryCtx.Err() == nil && passCtx.Err() == nil {
+			relCtx, cancelRel := context.WithTimeout(entryCtx, min(2*time.Second, entryBudget))
+			_ = m.store.ReleaseOperationLock(relCtx, p.id, m.bootID)
+			cancelRel()
+		}
+		cancelEntry()
 		if passCtx.Err() != nil {
 			break
 		}
-		relCtx, cancelRel := context.WithTimeout(passCtx, 2*time.Second)
-		_ = m.store.ReleaseOperationLock(relCtx, p.id, m.bootID)
-		cancelRel()
-		if passCtx.Err() != nil {
-			break
+	}
+	if attempted > 0 {
+		m.hasFlushCursor = true
+		if attempted >= len(snapshot) {
+			m.flushAfterAt = snapshot[start].at
+			m.flushAfterID = snapshot[start].id
+		} else {
+			m.flushAfterAt = lastAttempted.at
+			m.flushAfterID = lastAttempted.id
 		}
-		continue
 	}
 
 	m.pendingMu.Lock()
@@ -751,6 +819,8 @@ func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, active *active
 		select {
 		case <-stop:
 			return
+		case <-active.lostCh:
+			return
 		case <-active.renewed:
 			if next := active.syncExpiresAt(expiresAt); next.After(expiresAt) {
 				expiresAt = next
@@ -764,6 +834,9 @@ func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, active *active
 			}
 			expiryTimer.Reset(max(expiresAt.Sub(m.now()), time.Millisecond))
 		case <-ticker.C:
+			if active.isLost() {
+				return
+			}
 			expiresAt = active.syncExpiresAt(expiresAt)
 			rem := expiresAt.Sub(m.now())
 			if rem <= 0 {
@@ -772,14 +845,43 @@ func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, active *active
 			}
 			renewTimeout := min(m.heartbeatInterval, 5*time.Second, rem)
 			renewCtx, cancel := context.WithTimeout(hbCtx, renewTimeout)
-			updated, err := m.store.RenewOperationLock(renewCtx, opID, m.bootID, m.now(), m.leaseTTL)
-			cancel()
-			if errors.Is(err, store.ErrLockNotOwned) {
-				loseLock()
+			var (
+				updated store.OperationLock
+				err     error
+			)
+			select {
+			case active.renewSem <- struct{}{}:
+				if active.isLost() {
+					<-active.renewSem
+					cancel()
+					return
+				}
+				expiresAt = active.syncExpiresAt(expiresAt)
+				if !expiresAt.After(m.now()) {
+					loseLock()
+					<-active.renewSem
+					cancel()
+					return
+				}
+				updated, err = m.store.RenewOperationLock(renewCtx, opID, m.bootID, m.now(), m.leaseTTL)
+				if errors.Is(err, store.ErrLockNotOwned) {
+					loseLock()
+					<-active.renewSem
+					cancel()
+					return
+				}
+				if err == nil {
+					active.recordRenewal(updated.ExpiresAt)
+				}
+				<-active.renewSem
+			case <-active.lostCh:
+				cancel()
 				return
+			case <-renewCtx.Done():
+				err = renewCtx.Err()
 			}
+			cancel()
 			if err == nil {
-				active.recordRenewal(updated.ExpiresAt)
 				expiresAt = active.syncExpiresAt(updated.ExpiresAt)
 				resetExpiry(expiryTimer, expiresAt)
 			} else {

@@ -477,24 +477,24 @@ func clusterRemove(ctx context.Context, env Env, cmd *cli.Command) error {
 			return fmt.Errorf("uninstalling from %s on %s: %w; run mooctl cluster remove %s%s again", n.Name, ref, orchestrator.ErrLockLost, flags, ref)
 		}
 		nodeCtx := teardownCtx
-		if n.ControlPlane {
-			if serverLock != nil {
-				if cerr := serverLock.Confirm(teardownCtx); cerr != nil {
-					se, isStatus := errors.AsType[*apiclient.StatusError](cerr)
-					if !(isStatus && se.StatusCode == 404 && !orchestrator.IsLockLost(teardownCtx, nil) && teardownCtx.Err() == nil) {
-						if orchestrator.IsLockLost(teardownCtx, cerr) {
-							cerr = orchestrator.ErrLockLost
-						} else if teardownCtx.Err() != nil {
-							cerr = context.Cause(teardownCtx)
-						}
-						flags := ""
-						if len(gone) > 0 {
-							flags = "--unreachable "
-						}
-						return fmt.Errorf("uninstalling from %s on %s: %w; run mooctl cluster remove %s%s again", n.Name, ref, cerr, flags, ref)
+		if serverLock != nil {
+			if cerr := serverLock.Confirm(teardownCtx); cerr != nil {
+				se, isStatus := errors.AsType[*apiclient.StatusError](cerr)
+				if !(isStatus && se.StatusCode == 404 && !orchestrator.IsLockLost(teardownCtx, nil) && teardownCtx.Err() == nil) {
+					if orchestrator.IsLockLost(teardownCtx, cerr) {
+						cerr = orchestrator.ErrLockLost
+					} else if teardownCtx.Err() != nil {
+						cerr = context.Cause(teardownCtx)
 					}
+					flags := ""
+					if len(gone) > 0 {
+						flags = "--unreachable "
+					}
+					return fmt.Errorf("uninstalling from %s on %s: %w; run mooctl cluster remove %s%s again", n.Name, ref, cerr, flags, ref)
 				}
 			}
+		}
+		if n.ControlPlane {
 			nodeCtx = ctx
 		}
 		uninstalling := r.Step("Uninstalling k3s from " + n.Name)

@@ -117,6 +117,7 @@ type Service struct {
 	joinMu             sync.Mutex
 	joinOpMu           sync.Mutex
 	ephemeralJoins     map[string]ephemeralJoin
+	preparingJoins     map[string]struct{}
 	pendingRollbacks   map[string]pendingJoinRollback
 	pendingRollbackSeq uint64
 	domainWaitsMu      sync.Mutex

@@ -678,12 +678,16 @@ func (s *Store) RenewOperationLock(ctx context.Context, opID, bootID string, now
 		if curOpID != opID || curBoot != bootID || !curExp.After(now) {
 			return store.ErrLockNotOwned
 		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE operation_lock
-			SET expires_at = ?
-			WHERE id = 1 AND operation_id = ? AND boot_id = ?
-		`, formatTime(newExp), opID, bootID); err != nil {
-			return err
+		if newExp.After(curExp) {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE operation_lock
+				SET expires_at = ?
+				WHERE id = 1 AND operation_id = ? AND boot_id = ?
+			`, formatTime(newExp), opID, bootID); err != nil {
+				return err
+			}
+		} else {
+			newExp = curExp
 		}
 		acq, err := parseTime(acqRaw)
 		if err != nil {
