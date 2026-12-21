@@ -89,9 +89,19 @@ type domainProbeOutcome struct {
 }
 
 type clusterLockHold struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	opID    string
+	holdCtx context.Context
+	cancel  context.CancelCauseFunc
+	done    chan struct{}
+	err     error
+}
+
+type pendingJoinRollback struct {
+	status    store.JoinTokenStatus
+	reason    string
+	revokedAt *time.Time
+	at        time.Time
+	seq       uint64
 }
 
 // Service operates apps, reads cluster state, streams app logs and exec
@@ -107,6 +117,8 @@ type Service struct {
 	joinMu             sync.Mutex
 	joinOpMu           sync.Mutex
 	ephemeralJoins     map[string]ephemeralJoin
+	pendingRollbacks   map[string]pendingJoinRollback
+	pendingRollbackSeq uint64
 	domainWaitsMu      sync.Mutex
 	domainWaits        map[string]chan domainProbeOutcome
 	domainProbeTimeout time.Duration

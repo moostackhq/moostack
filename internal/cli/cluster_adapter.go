@@ -80,18 +80,32 @@ type cliClusterNodeClient struct {
 	env    Env
 }
 
-func (c *cliClusterNodeClient) AcquireClusterLock(ctx context.Context, kind string) (<-chan struct{}, func(), func(), error) {
+func (c *cliClusterNodeClient) AcquireClusterLock(ctx context.Context, kind string) (cluster.ClusterLockHandle, error) {
 	lock, err := c.client.AcquireClusterLock(ctx, kind)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, nil, nil, context.Cause(ctx)
+			return cluster.ClusterLockHandle{}, context.Cause(ctx)
 		}
 		if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
-			return nil, nil, nil, cluster.ErrServerConfigUnsupported
+			return cluster.ClusterLockHandle{}, cluster.ErrServerConfigUnsupported
 		}
-		return nil, nil, nil, mapNodeAPIError("", err)
+		return cluster.ClusterLockHandle{}, mapNodeAPIError("", err)
 	}
-	return lock.Lost(), lock.Release, lock.Close, nil
+	return cluster.ClusterLockHandle{
+		Lost: lock.Lost(),
+		Confirm: func(confirmCtx context.Context) error {
+			err := lock.Confirm(confirmCtx)
+			if err != nil {
+				if se, ok := errors.AsType[*apiclient.StatusError](err); ok && se.StatusCode == 404 {
+					return cluster.ErrServerConfigUnsupported
+				}
+				return mapNodeAPIError("", err)
+			}
+			return nil
+		},
+		Release: lock.Release,
+		Close:   lock.Close,
+	}, nil
 }
 
 func (c *cliClusterNodeClient) ClusterSnapshot(ctx context.Context) (cluster.State, bool, error) {

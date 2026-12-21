@@ -3,6 +3,7 @@ package cluster_test
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"strings"
@@ -60,6 +61,9 @@ func (f *fakeNodeServer) BootstrapCluster(_ context.Context, _ string, engine cl
 	defer f.mu.Unlock()
 	if f.bootstrapErr != nil {
 		return f.bootstrapErr
+	}
+	if engine == (clusterdir.Engine{}) && comps == (clusterdir.Components{}) && cp == nil {
+		return nil
 	}
 	f.hasState = true
 	if engine.Type != "" {
@@ -312,7 +316,6 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 	_ = defaults.Load()
 	srv.calls = nil
 
-	// 1. Add worker via NodeAdd -> must call CreateJoinToken -> PrepareNodeJoin -> JoinNode -> CompleteNodeJoin without host SSH flock.
 	plan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
 	if err != nil {
 		t.Fatalf("PlanChange(NodeAdd): %v", err)
@@ -327,13 +330,11 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 	if got := srv.snapshotCalls(); !slices.Equal(got, wantAdd) {
 		t.Fatalf("server calls during NodeAdd = %v, want %v", got, wantAdd)
 	}
-	// Seed SQLite record for worker2 as server would.
 	srv.nodes["node2"] = cluster.ServerNodeInfo{
 		Name: "node2", Target: "root@h2", HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(wKey))),
 		Status: "active", Readiness: model.NodeReady,
 	}
 
-	// 2. Remove worker via NodeRemove -> DrainNode -> local SSH Uninstall -> RemoveNode(uninstalled=true).
 	srv.calls = nil
 	rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node2"}, nil)
 	if err != nil {
@@ -347,7 +348,6 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 		t.Fatalf("server calls during NodeRemove = %v, want %v", got, wantRm)
 	}
 
-	// 3. Failed CompleteNodeJoin triggers FailNodeJoin rollback.
 	srv.calls = nil
 	srv.failComplete = errors.New("node never became Ready")
 	failPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeAdd{Target: "root@h2", PrivateAddress: netip.MustParseAddr("10.0.0.3")}, nil)
@@ -361,7 +361,6 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 		t.Fatalf("expected FailNodeJoin rollback on failure, got calls=%v", srv.snapshotCalls())
 	}
 
-	// 4. CompleteNodeJoin drops AFTER server finalized the node -> succeeds without uninstalling worker.
 	_ = h.orch.DeleteNode(ctx, "node2", nil)
 	srv.calls = nil
 	srv.failComplete = errors.New("connection reset by peer")
@@ -379,7 +378,6 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 		t.Fatalf("must not call FailNodeJoin when server already finalized %s", dropName)
 	}
 
-	// 5. Post-drain NodesOverview refresh failure aborts before SSH uninstall.
 	srv.failComplete = nil
 	srv.calls = nil
 	srv.overviewCalls = 0
@@ -396,7 +394,6 @@ func TestWorkerAddAndSafeRemoveThroughNodeServer(t *testing.T) {
 		t.Fatal("RemoveNode must not run with stale revision after NodesOverview refresh error")
 	}
 
-	// 6. SQLite-pinned SSH target with corrupt HostKey fails closed.
 	srv.overviewErr = nil
 	srv.overviewErrAfter = 0
 	h.orch.PutLiveNode(model.Node{Name: "stray-corrupt", PrivateAddress: netip.MustParseAddr("10.0.0.9")})
@@ -788,31 +785,416 @@ func TestApplyFailsClosedAndLegacyFallback(t *testing.T) {
 			t.Fatalf("node1 removed despite NodeServer failure with FromServer: %+v", nodesNow)
 		}
 	})
+
+	t.Run("last-node removal confirms server lock before CP uninstall and aborts on confirm failure", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		baseSrv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+		srv := &lockingFakeNodeServer{fakeNodeServer: baseSrv}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &preflightOrch{Fake: h.orch}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rec = rec
+		h.bootstrapCP(t)
+
+		rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1"}, nil)
+		if err != nil {
+			t.Fatalf("PlanChange(NodeRemove node1): %v", err)
+		}
+		srv.confirmErr = orchestrator.ErrLockLost
+		if _, err := rec.Apply(ctx, rmPlan, nil); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Apply(confirm lost) = %v, want ErrLockLost", err)
+		}
+		if srv.lockConfirmed != 1 || srv.lockReleased != 1 || srv.lockClosed != 0 {
+			t.Fatalf("lock confirmed=%d released=%d closed=%d, want 1/1/0", srv.lockConfirmed, srv.lockReleased, srv.lockClosed)
+		}
+		if nodesNow, _ := h.orch.Nodes(ctx); !slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" }) {
+			t.Fatalf("node1 uninstalled despite Confirm failure: %+v", nodesNow)
+		}
+
+		rmPlan503, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1"}, nil)
+		if err != nil {
+			t.Fatalf("PlanChange(503 confirm): %v", err)
+		}
+		srv.confirmErr = errors.New("server returned 503: service_unavailable")
+		if _, err := rec.Apply(ctx, rmPlan503, nil); err == nil || !strings.Contains(err.Error(), "503") || errors.Is(err, context.Canceled) {
+			t.Fatalf("Apply(503 confirm) = %v, want preserved 503 error (not context.Canceled)", err)
+		}
+
+		rmPlanLegacy, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1"}, nil)
+		if err != nil {
+			t.Fatalf("PlanChange(legacy confirm): %v", err)
+		}
+		srv.confirmErr = cluster.ErrServerConfigUnsupported
+		if _, err := rec.Apply(ctx, rmPlanLegacy, nil); err != nil {
+			t.Fatalf("Apply(legacy 404 confirm while stream alive) = %v, want nil", err)
+		}
+	})
+
+	t.Run("unreachable CP removal fails closed when ClusterSnapshot errors after AcquireClusterLock succeeded", func(t *testing.T) {
+		t.Parallel()
+		h := newTestHarness(t)
+		baseSrv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+		srv := &lockingFakeNodeServer{fakeNodeServer: baseSrv}
+		rec, err := cluster.New(cluster.Deps{
+			Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+				return &preflightOrch{Fake: h.orch}, nil
+			},
+			Hosts:        h.dialer,
+			HostKeys:     h.hostKeys,
+			Operations:   h.ops,
+			Secrets:      h.secrets,
+			Registry:     h.reg,
+			ConsoleProbe: h.probe,
+			DNS:          h.dns,
+			Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+			NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+				return srv, func() {}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rec = rec
+		h.bootstrapCP(t)
+
+		srv.snapErr = errors.New("server returned 503: temporary snapshot failure")
+		rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1", Unreachable: true}, nil)
+		if err != nil {
+			t.Fatalf("PlanChange(--unreachable with 503 snapshot): %v", err)
+		}
+		if _, err := rec.Apply(ctx, rmPlan, nil); !errors.Is(err, srv.snapErr) {
+			t.Fatalf("Apply(503 snapshot after AcquireClusterLock succeeded) = %v, want %v", err, srv.snapErr)
+		}
+		if nodesNow, _ := h.orch.Nodes(ctx); !slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" }) {
+			t.Fatalf("node1 removed despite 503 snapshot after lock acquired: %+v", nodesNow)
+		}
+	})
+
+	t.Run("unreachable CP removal after SSH reconnects enforces server locking", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name            string
+			failDials       int
+			lockErr         error
+			wantErrContains string
+		}{
+			{
+				name:            "SSH reconnects before Plan HostReachable probe while server rejects lock with ErrLockHeld",
+				failDials:       1,
+				lockErr:         errors.New("another operation is currently running on the cluster"),
+				wantErrContains: "another operation",
+			},
+			{
+				name:            "SSH reconnects before Plan HostReachable probe while server rejects lock with 503 and snapshot succeeds",
+				failDials:       1,
+				lockErr:         errors.New("server returned 503: service_unavailable"),
+				wantErrContains: "503",
+			},
+			{
+				name:            "SSH reconnects between Plan and Apply while server rejects lock with ErrLockHeld",
+				failDials:       2,
+				lockErr:         errors.New("another operation is currently running on the cluster"),
+				wantErrContains: "another operation",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t)
+				baseSrv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+				srv := &lockingFakeNodeServer{fakeNodeServer: baseSrv}
+				dialCount := 0
+				dialGate := &flakyDialer{
+					base: h.dialer,
+					shouldFail: func() bool {
+						dialCount++
+						return dialCount <= tc.failDials
+					},
+				}
+				rec, err := cluster.New(cluster.Deps{
+					Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+						return &preflightOrch{Fake: h.orch}, nil
+					},
+					Hosts:        h.dialer,
+					HostKeys:     h.hostKeys,
+					Operations:   h.ops,
+					Secrets:      h.secrets,
+					Registry:     h.reg,
+					ConsoleProbe: h.probe,
+					DNS:          h.dns,
+					Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+					NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+						return srv, func() {}, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.rec = rec
+				h.bootstrapCP(t)
+
+				recFlaky, err := cluster.New(cluster.Deps{
+					Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+						return &preflightOrch{Fake: h.orch}, nil
+					},
+					Hosts:        dialGate,
+					HostKeys:     h.hostKeys,
+					Operations:   h.ops,
+					Secrets:      h.secrets,
+					Registry:     h.reg,
+					ConsoleProbe: h.probe,
+					DNS:          h.dns,
+					Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+					NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+						return srv, func() {}, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				rmPlan, err := recFlaky.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1", Unreachable: true}, nil)
+				if err != nil {
+					t.Fatalf("PlanChange(--unreachable node1): %v", err)
+				}
+				srv.lockErr = tc.lockErr
+				if _, err := recFlaky.Apply(ctx, rmPlan, nil); err == nil || !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Fatalf("Apply(--unreachable after SSH reconnect) = %v, want error containing %q", err, tc.wantErrContains)
+				}
+				if nodesNow, _ := h.orch.Nodes(ctx); !slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" }) {
+					t.Fatalf("node1 uninstalled despite rejected lock after SSH reconnect: %+v", nodesNow)
+				}
+			})
+		}
+	})
+
+	t.Run("disappearing server snapshot fails closed instead of tearing down with stale state", func(t *testing.T) {
+		t.Parallel()
+		for _, unreachable := range []bool{false, true} {
+			name := "normal"
+			if unreachable {
+				name = "unreachable"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				h := newTestHarness(t)
+				srv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+				rec, err := cluster.New(cluster.Deps{
+					Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+						return &preflightOrch{Fake: h.orch}, nil
+					},
+					Hosts:        h.dialer,
+					HostKeys:     h.hostKeys,
+					Operations:   h.ops,
+					Secrets:      h.secrets,
+					Registry:     h.reg,
+					ConsoleProbe: h.probe,
+					DNS:          h.dns,
+					Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+					NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+						return srv, func() {}, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.rec = rec
+				h.bootstrapCP(t)
+
+				rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1", Unreachable: unreachable}, nil)
+				if err != nil {
+					t.Fatalf("PlanChange(NodeRemove node1): %v", err)
+				}
+				srv.mu.Lock()
+				srv.hasState = false
+				srv.mu.Unlock()
+				var ccErr *cluster.ConcurrentChangeError
+				if _, err := rec.Apply(ctx, rmPlan, nil); !errors.As(err, &ccErr) {
+					t.Fatalf("Apply(disappearing snapshot) = %v, want ConcurrentChangeError", err)
+				}
+				if nodesNow, _ := h.orch.Nodes(ctx); !slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" }) {
+					t.Fatalf("node1 removed despite disappearing server snapshot: %+v", nodesNow)
+				}
+			})
+		}
+	})
+
+	t.Run("seeded state-machine over last-node teardown with NodeServer faults, reconnects, and disappearing snapshots", func(t *testing.T) {
+		t.Parallel()
+		const seed uint64 = 2026122102
+		rng := rand.New(rand.NewPCG(seed, seed^0x7171))
+		t.Logf("seed=%d", seed)
+
+		for step := range 20 {
+			h := newTestHarness(t)
+			baseSrv := &fakeNodeServer{rev: 1, nodes: map[string]cluster.ServerNodeInfo{}}
+			srv := &lockingFakeNodeServer{fakeNodeServer: baseSrv}
+			recBoot, err := cluster.New(cluster.Deps{
+				Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+					return &preflightOrch{Fake: h.orch}, nil
+				},
+				Hosts:        h.dialer,
+				HostKeys:     h.hostKeys,
+				Operations:   h.ops,
+				Secrets:      h.secrets,
+				Registry:     h.reg,
+				ConsoleProbe: h.probe,
+				DNS:          h.dns,
+				Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+				NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+					return srv, func() {}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.rec = recBoot
+			h.bootstrapCP(t)
+
+			unreachable := rng.IntN(2) == 0
+			failDials := 0
+			if unreachable {
+				failDials = rng.IntN(3)
+			}
+			dialCalls := 0
+			dialer := &flakyDialer{
+				base: h.dialer,
+				shouldFail: func() bool {
+					dialCalls++
+					return dialCalls <= failDials
+				},
+			}
+			rec, err := cluster.New(cluster.Deps{
+				Orchestrator: func(orchestrator.Host, cluster.OrchestratorSpec) (cluster.Orchestrator, error) {
+					return &preflightOrch{Fake: h.orch}, nil
+				},
+				Hosts:        dialer,
+				HostKeys:     h.hostKeys,
+				Operations:   h.ops,
+				Secrets:      h.secrets,
+				Registry:     h.reg,
+				ConsoleProbe: h.probe,
+				DNS:          h.dns,
+				Build:        cluster.BuildConfig{Info: buildinfo.Info{Version: "v0.1.0", Channel: buildinfo.ChannelRelease, Release: true}},
+				NodeServer: func(context.Context, cluster.Host, cluster.Node, clusterdir.Cluster, cluster.Orchestrator) (cluster.NodeLifecycleClient, func(), error) {
+					return srv, func() {}, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rmPlan, err := rec.PlanChange(ctx, h.dir, cluster.NodeRemove{Name: "node1", Unreachable: unreachable}, nil)
+			if err != nil {
+				t.Fatalf("step %d PlanChange: %v", step, err)
+			}
+			planReadServer := failDials == 0
+
+			faultKind := rng.IntN(5)
+			mustRefuse := false
+			switch faultKind {
+			case 0:
+				srv.lockErr = errors.New("another operation is currently running on the cluster")
+				mustRefuse = true
+			case 1:
+				srv.lockErr = errors.New("server returned 503: service_unavailable")
+				mustRefuse = true
+			case 2:
+				srv.confirmErr = orchestrator.ErrLockLost
+				mustRefuse = true
+			case 3:
+				srv.mu.Lock()
+				srv.hasState = false
+				srv.mu.Unlock()
+				mustRefuse = planReadServer
+			case 4:
+				srv.snapErr = errors.New("server returned 503: snap")
+				mustRefuse = true
+			}
+
+			_, applyErr := rec.Apply(ctx, rmPlan, nil)
+			nodesNow, _ := h.orch.Nodes(ctx)
+			stillHasCP := slices.ContainsFunc(nodesNow, func(n model.NodeState) bool { return n.Name == "node1" })
+			if mustRefuse {
+				if applyErr == nil {
+					t.Fatalf("step %d (unreachable=%v failDials=%d fault=%d): Apply succeeded, want refusal", step, unreachable, failDials, faultKind)
+				}
+				if !stillHasCP {
+					t.Fatalf("step %d (unreachable=%v failDials=%d fault=%d): node1 uninstalled despite refusal", step, unreachable, failDials, faultKind)
+				}
+			} else if applyErr != nil {
+				t.Fatalf("step %d (unreachable=%v failDials=%d fault=%d): Apply = %v, want nil", step, unreachable, failDials, faultKind, applyErr)
+			}
+		}
+	})
+}
+
+type flakyDialer struct {
+	base       cluster.HostDialer
+	mu         sync.Mutex
+	shouldFail func() bool
+}
+
+func (f *flakyDialer) Dial(ctx context.Context, target string, key ssh.PublicKey) (cluster.Host, ssh.PublicKey, error) {
+	f.mu.Lock()
+	fail := f.shouldFail != nil && f.shouldFail()
+	f.mu.Unlock()
+	if fail {
+		return nil, nil, errors.New("dial tcp " + target + ": no route to host")
+	}
+	return f.base.Dial(ctx, target, key)
 }
 
 type lockingFakeNodeServer struct {
 	*fakeNodeServer
-	lockErr      error
-	lockAcquired int
-	lockReleased int
-	lockClosed   int
+	lockErr       error
+	confirmErr    error
+	lockAcquired  int
+	lockConfirmed int
+	lockReleased  int
+	lockClosed    int
 }
 
-func (l *lockingFakeNodeServer) AcquireClusterLock(_ context.Context, _ string) (<-chan struct{}, func(), func(), error) {
+func (l *lockingFakeNodeServer) AcquireClusterLock(_ context.Context, _ string) (cluster.ClusterLockHandle, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.lockErr != nil {
-		return nil, nil, nil, l.lockErr
+		return cluster.ClusterLockHandle{}, l.lockErr
 	}
 	l.lockAcquired++
 	lost := make(chan struct{})
-	return lost, func() {
-		l.mu.Lock()
-		l.lockReleased++
-		l.mu.Unlock()
-	}, func() {
-		l.mu.Lock()
-		l.lockClosed++
-		l.mu.Unlock()
+	return cluster.ClusterLockHandle{
+		Lost: lost,
+		Confirm: func(context.Context) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.lockConfirmed++
+			return l.confirmErr
+		},
+		Release: func() {
+			l.mu.Lock()
+			l.lockReleased++
+			l.mu.Unlock()
+		},
+		Close: func() {
+			l.mu.Lock()
+			l.lockClosed++
+			l.mu.Unlock()
+		},
 	}, nil
 }

@@ -1987,18 +1987,58 @@ func (s *Service) HoldClusterLock(ctx context.Context, kind string, hold func(ho
 		close(entry.done)
 	}()
 	runErr = s.ops.RunSync(ctx, kind, func(opCtx context.Context) error {
-		holdCtx, cancelHold := context.WithCancel(opCtx)
-		defer cancelHold()
+		holdCtx, cancelHold := context.WithCancelCause(opCtx)
+		defer cancelHold(nil)
 		s.clusterLocksMu.Lock()
 		if s.clusterLocks == nil {
 			s.clusterLocks = map[string]*clusterLockHold{}
 		}
+		entry.opID = operations.OperationID(opCtx)
+		entry.holdCtx = holdCtx
 		entry.cancel = cancelHold
 		s.clusterLocks[holdID] = entry
 		s.clusterLocksMu.Unlock()
 		return hold(holdCtx, holdID)
 	})
 	return runErr
+}
+
+func (s *Service) ConfirmClusterLock(ctx context.Context, holdID string) error {
+	if s.store == nil || s.ops == nil {
+		return ErrStoreUnavailable
+	}
+	holdID = strings.TrimSpace(holdID)
+	if holdID == "" {
+		return orchestrator.ErrLockLost
+	}
+	s.clusterLocksMu.Lock()
+	h, ok := s.clusterLocks[holdID]
+	s.clusterLocksMu.Unlock()
+	if !ok || h.holdCtx == nil || h.holdCtx.Err() != nil {
+		return orchestrator.ErrLockLost
+	}
+	if err := s.ops.ConfirmOperationLock(ctx, h.opID); err != nil {
+		if errors.Is(err, store.ErrLockNotOwned) {
+			if h.cancel != nil {
+				h.cancel(orchestrator.ErrLockLost)
+			}
+			return orchestrator.ErrLockLost
+		}
+		if errors.Is(err, operations.ErrManagerClosed) {
+			if h.cancel != nil {
+				h.cancel(operations.ErrManagerClosed)
+			}
+			return orchestrator.ErrLockLost
+		}
+		return err
+	}
+	s.clusterLocksMu.Lock()
+	cur, still := s.clusterLocks[holdID]
+	s.clusterLocksMu.Unlock()
+	if !still || cur != h || h.holdCtx.Err() != nil {
+		return orchestrator.ErrLockLost
+	}
+	return nil
 }
 
 func (s *Service) ReleaseClusterLock(ctx context.Context, holdID string) error {
@@ -2012,7 +2052,7 @@ func (s *Service) ReleaseClusterLock(ctx context.Context, holdID string) error {
 	if !ok {
 		return store.ErrNotFound
 	}
-	h.cancel()
+	h.cancel(nil)
 	select {
 	case <-h.done:
 		return h.err

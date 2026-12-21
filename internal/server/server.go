@@ -108,6 +108,7 @@ func NewWithAuthenticator(svc *Service, authSvc *auth.Service, authn auth.Authen
 	apiMux.HandleFunc("GET /api/v1/cluster/nodes", s.requireAuth(s.handleClusterNodes))
 	apiMux.HandleFunc("POST /api/v1/cluster/bootstrap", s.requireAuth(s.handleClusterBootstrap))
 	apiMux.HandleFunc("POST /api/v1/cluster/lock", s.requireAuth(s.handleClusterLock))
+	apiMux.HandleFunc("POST /api/v1/cluster/lock/{id}/confirm", s.requireAuth(s.handleConfirmClusterLock))
 	apiMux.HandleFunc("DELETE /api/v1/cluster/lock/{id}", s.requireAuth(s.handleReleaseClusterLock))
 	apiMux.HandleFunc("POST /api/v1/cluster/plan", s.requireAuth(s.handleClusterPlan))
 	apiMux.HandleFunc("POST /api/v1/cluster/apply", s.requireAuth(s.handleClusterApply))
@@ -660,6 +661,25 @@ func (s *Server) handleClusterLock(w http.ResponseWriter, r *http.Request, _ aut
 	if !acquired && err != nil {
 		s.writeClusterMutationError(w, r, "acquiring cluster lock", err)
 	}
+}
+
+func (s *Server) handleConfirmClusterLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+	id := r.PathValue("id")
+	if strings.TrimSpace(id) == "" {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "lock id is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), apiReadTimeout)
+	defer cancel()
+	if err := s.service.ConfirmClusterLock(ctx, id); err != nil {
+		if orchestrator.IsLockLost(ctx, err) || errors.Is(err, store.ErrLockNotOwned) {
+			writeAPIError(w, http.StatusConflict, "lock_lost", "cluster lock is no longer held")
+			return
+		}
+		s.writeClusterMutationError(w, r, "confirming cluster lock", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleReleaseClusterLock(w http.ResponseWriter, r *http.Request, _ auth.Principal) {

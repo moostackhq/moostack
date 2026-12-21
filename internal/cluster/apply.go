@@ -20,8 +20,16 @@ import (
 	"github.com/moostackhq/moostack/internal/store"
 )
 
+// ClusterLockHandle represents an active server-side cluster lock lease.
+type ClusterLockHandle struct {
+	Lost    <-chan struct{}
+	Confirm func(ctx context.Context) error
+	Release func()
+	Close   func()
+}
+
 type clusterLockAcquirer interface {
-	AcquireClusterLock(ctx context.Context, kind string) (lost <-chan struct{}, release func(), closeOnly func(), err error)
+	AcquireClusterLock(ctx context.Context, kind string) (ClusterLockHandle, error)
 }
 
 func isServerLockHeldError(err error) bool {
@@ -36,43 +44,117 @@ func isServerLockHeldError(err error) bool {
 		strings.Contains(msg, "another cluster operation is already in progress")
 }
 
-func checkRemoveCPLockOnly(ctx context.Context, srv NodeLifecycleClient, ref string, unreachable, hadServerState bool) error {
+func checkRemoveCPLockOnly(ctx context.Context, srv NodeLifecycleClient, ref string, unreachable, hadServerState bool) (deferredErr error, err error) {
 	berr := srv.BootstrapCluster(ctx, ref, clusterdir.Engine{}, clusterdir.Components{}, nil)
 	if berr == nil || errors.Is(berr, ErrServerConfigUnsupported) {
-		return nil
+		return nil, nil
 	}
 	if orchestrator.IsLockLost(ctx, berr) {
-		return orchestrator.ErrLockLost
+		return nil, orchestrator.ErrLockLost
 	}
 	if ctx.Err() != nil {
-		return context.Cause(ctx)
+		return nil, context.Cause(ctx)
 	}
 	if isServerLockHeldError(berr) || !unreachable || hadServerState {
-		return berr
+		return nil, berr
 	}
-	return nil
+	return berr, nil
 }
 
-func acquireRemoveCPLock(ctx context.Context, srv NodeLifecycleClient, ref string, unreachable, hadServerState bool) (<-chan struct{}, func(), func(), error) {
+func acquireRemoveCPLock(ctx context.Context, srv NodeLifecycleClient, ref string, unreachable, hadServerState bool) (handle ClusterLockHandle, deferredErr error, err error) {
 	if acq, ok := srv.(clusterLockAcquirer); ok {
-		lost, release, closeOnly, lerr := acq.AcquireClusterLock(ctx, "cluster.remove")
+		h, lerr := acq.AcquireClusterLock(ctx, "cluster.remove")
 		if lerr == nil {
-			return lost, release, closeOnly, nil
+			return h, nil, nil
 		}
 		if !errors.Is(lerr, ErrServerConfigUnsupported) {
 			if orchestrator.IsLockLost(ctx, lerr) {
-				return nil, nil, nil, orchestrator.ErrLockLost
+				return ClusterLockHandle{}, nil, orchestrator.ErrLockLost
 			}
 			if ctx.Err() != nil {
-				return nil, nil, nil, context.Cause(ctx)
+				return ClusterLockHandle{}, nil, context.Cause(ctx)
 			}
 			if isServerLockHeldError(lerr) || !unreachable || hadServerState {
-				return nil, nil, nil, lerr
+				return ClusterLockHandle{}, nil, lerr
 			}
-			return nil, nil, nil, nil
+			return ClusterLockHandle{}, lerr, nil
 		}
 	}
-	return nil, nil, nil, checkRemoveCPLockOnly(ctx, srv, ref, unreachable, hadServerState)
+	deferredErr, err = checkRemoveCPLockOnly(ctx, srv, ref, unreachable, hadServerState)
+	return ClusterLockHandle{}, deferredErr, err
+}
+
+func confirmClusterLock(ctx context.Context, h *ClusterLockHandle) error {
+	if h == nil {
+		return nil
+	}
+	if orchestrator.IsLockLost(ctx, nil) {
+		return orchestrator.ErrLockLost
+	}
+	if h.Lost != nil {
+		select {
+		case <-h.Lost:
+			return orchestrator.ErrLockLost
+		default:
+		}
+	}
+	if h.Confirm == nil {
+		return nil
+	}
+	confirmCtx := ctx
+	var cancelConfirm context.CancelCauseFunc
+	var watchDone chan struct{}
+	if h.Lost != nil {
+		var baseCtx context.Context
+		baseCtx, cancelConfirm = context.WithCancelCause(ctx)
+		confirmCtx = orchestrator.WithLock(baseCtx, h.Lost)
+		watchDone = make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			select {
+			case <-h.Lost:
+				if ctx.Err() == nil {
+					cancelConfirm(orchestrator.ErrLockLost)
+				}
+			case <-baseCtx.Done():
+			}
+		}()
+	}
+	err := h.Confirm(confirmCtx)
+	lostDuringCall := orchestrator.IsLockLost(confirmCtx, err)
+	ctxCanceled := confirmCtx.Err() != nil
+	ctxCause := context.Cause(confirmCtx)
+	if cancelConfirm != nil {
+		cancelConfirm(nil)
+		<-watchDone
+	}
+	if lostDuringCall {
+		return orchestrator.ErrLockLost
+	}
+	if ctxCanceled {
+		return ctxCause
+	}
+	if err != nil {
+		if errors.Is(err, ErrServerConfigUnsupported) {
+			if h.Lost != nil {
+				select {
+				case <-h.Lost:
+					return orchestrator.ErrLockLost
+				default:
+				}
+			}
+			return nil
+		}
+		return err
+	}
+	if h.Lost != nil {
+		select {
+		case <-h.Lost:
+			return orchestrator.ErrLockLost
+		default:
+		}
+	}
+	return nil
 }
 
 const (
@@ -168,9 +250,10 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 
 	var cpClient Host
 	var lockTarget LockTarget
+	withoutCP := ex.withoutCP
 
 	switch {
-	case ex.hasCPState && !ex.withoutCP:
+	case ex.hasCPState && !withoutCP:
 		target := ex.cpState.Target
 		for _, tu := range plan.TargetUpdates {
 			if tu.ControlPlane {
@@ -189,6 +272,18 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		defer cpClient.Close()
 		if plan.RemoveCP != nil {
 			lockTarget = LockTarget{Host: cpClient}
+		}
+	case ex.hasCPState && withoutCP:
+		var dialErr error
+		cpClient, _, dialErr = r.deps.Hosts.Dial(ctx, ex.cpState.Target, ex.cpState.HostKey)
+		if dialErr == nil {
+			defer cpClient.Close()
+			withoutCP = false
+			if plan.RemoveCP != nil {
+				lockTarget = LockTarget{Host: cpClient}
+			}
+		} else if ctx.Err() != nil {
+			return out, context.Cause(ctx)
 		}
 	case !ex.hasCPState && plan.AddCP != nil:
 		var err error
@@ -288,7 +383,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		cpAddr = plan.AddCP.Node.PrivateAddress
 	}
 	var orch Orchestrator
-	if !ex.withoutCP {
+	if !withoutCP {
 		var orchCP orchestrator.Host
 		if ex.hasCPState {
 			orchCP = cpClient
@@ -314,20 +409,20 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	}
 
 	var (
-		nodeSrv             NodeLifecycleClient
-		cleanupNodeSrv      func()
-		cpServerLockLost    <-chan struct{}
-		cpServerLockRelease func()
-		cpServerLockClose   func()
-		cpUninstalled       bool
+		nodeSrv        NodeLifecycleClient
+		cleanupNodeSrv func()
+		cpServerLock   *ClusterLockHandle
+		cpUninstalled  bool
 	)
 	defer func() {
-		if cpUninstalled {
-			if cpServerLockClose != nil {
-				cpServerLockClose()
+		if cpServerLock != nil {
+			if cpUninstalled {
+				if cpServerLock.Close != nil {
+					cpServerLock.Close()
+				}
+			} else if cpServerLock.Release != nil {
+				cpServerLock.Release()
 			}
-		} else if cpServerLockRelease != nil {
-			cpServerLockRelease()
 		}
 		if cleanupNodeSrv != nil {
 			cleanupNodeSrv()
@@ -358,7 +453,8 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 
 	stateNow := ex.plannedState
 	hasStateNow := ex.hasPlannedState
-	if ex.hasCPState && !ex.withoutCP && r.deps.NodeServer != nil {
+	serverReachable := ex.plannedState.FromServer
+	if ex.hasCPState && !withoutCP && r.deps.NodeServer != nil {
 		srv, serr := getNodeServer()
 		if serr != nil {
 			if orchestrator.IsLockLost(ctx, serr) {
@@ -371,23 +467,43 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 				return out, serr
 			}
 		} else if srv != nil {
+			var deferredLockErr error
 			if plan.RemoveCP != nil {
 				if len(plan.RemoveWorkers) == 0 {
-					lost, release, closeOnly, lerr := acquireRemoveCPLock(ctx, srv, d.Cluster.Ref, ex.unreachable, ex.plannedState.FromServer)
+					handle, defErr, lerr := acquireRemoveCPLock(ctx, srv, d.Cluster.Ref, ex.unreachable, ex.plannedState.FromServer)
 					if lerr != nil {
 						return out, lerr
 					}
-					cpServerLockLost, cpServerLockRelease, cpServerLockClose = lost, release, closeOnly
-				} else if lerr := checkRemoveCPLockOnly(ctx, srv, d.Cluster.Ref, ex.unreachable, ex.plannedState.FromServer); lerr != nil {
-					return out, lerr
+					deferredLockErr = defErr
+					if handle.Lost != nil || handle.Confirm != nil || handle.Release != nil || handle.Close != nil {
+						h := handle
+						cpServerLock = &h
+						serverReachable = true
+					}
+				} else {
+					defErr, lerr := checkRemoveCPLockOnly(ctx, srv, d.Cluster.Ref, ex.unreachable, ex.plannedState.FromServer)
+					if lerr != nil {
+						return out, lerr
+					}
+					deferredLockErr = defErr
 				}
 			}
 			snap, ok, sErr := srv.ClusterSnapshot(ctx)
 			if sErr != nil {
-				if plan.RemoveCP == nil || !ex.unreachable || ex.plannedState.FromServer {
+				if orchestrator.IsLockLost(ctx, sErr) {
+					return out, orchestrator.ErrLockLost
+				}
+				if ctx.Err() != nil {
+					return out, context.Cause(ctx)
+				}
+				if plan.RemoveCP == nil || !ex.unreachable || serverReachable {
 					return out, sErr
 				}
 			} else if ok {
+				serverReachable = true
+				if deferredLockErr != nil {
+					return out, deferredLockErr
+				}
 				var liveNodesNow []model.NodeState
 				if orch != nil {
 					if ln, nerr := orch.Nodes(ctx); nerr == nil {
@@ -395,11 +511,18 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 					}
 				}
 				stateNow = enrichServerSnapshot(snap, ex.cpState, d.Cluster, liveNodesNow)
+				stateNow.FromServer = true
 				hasStateNow = true
+			} else if ex.plannedState.FromServer {
+				return out, &ConcurrentChangeError{
+					Ref:     d.Cluster.Ref,
+					Subject: "state",
+					Message: fmt.Sprintf("%s's server state is no longer available; run again", d.Cluster.Ref),
+				}
 			}
 		}
 	}
-	if ex.hasPlannedState && hasStateNow {
+	if ex.hasPlannedState && hasStateNow && !ex.withoutCP {
 		if stateNow.Engine != ex.plannedStateEngine || stateNow.Components != ex.plannedStateComponents || !maps.Equal(stateNow.Storage, ex.plannedStateStorage) {
 			return out, &ConcurrentChangeError{
 				Ref:     d.Cluster.Ref,
@@ -493,7 +616,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 		plan.AddCP.Preflight = foundNow
 	}
 
-	if ex.hasCPState && !ex.withoutCP {
+	if ex.hasCPState && !withoutCP {
 		known, err := clusterNodeNames(ctx, orch)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -891,7 +1014,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 	hasConfigStages := plan.ACME != nil || plan.Storage != nil || plan.Features != nil || plan.Domain != nil
 
 	reconcileConfigStages := func() (StageKind, string, error) {
-		if r.deps.NodeServer != nil && !ex.shortcut && plan.RemoveCP == nil && !ex.withoutCP && hasConfigStages {
+		if r.deps.NodeServer != nil && !ex.shortcut && plan.RemoveCP == nil && !withoutCP && hasConfigStages {
 			srv, serr := getNodeServer()
 			if serr != nil {
 				return StageStorage, "config", serr
@@ -1026,7 +1149,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 			}
 		}
 
-		if ex.withoutCP {
+		if withoutCP {
 			if workerConn != nil {
 				emit(tell, Event{Kind: EventStepStart, Step: StepUninstallNode, Label: "Uninstalling"})
 				o, oerr := r.deps.Orchestrator(nil, OrchestratorSpec{
@@ -1066,6 +1189,9 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 						err = errors.New("node lifecycle client is unavailable")
 					} else {
 						err, last, handledCleanly = r.removeWorkerViaServer(ctx, tell, orch, srv, rm, workerConn, ex.unreachable, ex.loseVolumes)
+						if err == nil {
+							serverReachable = true
+						}
 					}
 				}
 			} else {
@@ -1135,59 +1261,36 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 
 	if plan.RemoveCP != nil {
 		rm := *plan.RemoveCP
-		if ex.withoutCP {
-			var host Host
-			if rm.HostReachable {
-				emit(tell, Event{Kind: EventStepStart, Step: StepConnect, Label: "Connecting to " + rm.Node.Target})
-				host, err = r.dialNode(ctx, rm.Node)
-				if err != nil {
-					if ctx.Err() != nil {
-						emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-						return failStage(StageRemoveControlPlane, rm.Name, err)
-					}
-					emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
-					host = nil
-				} else {
-					emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
-				}
-			}
-			if host != nil {
-				o, oerr := r.deps.Orchestrator(nil, OrchestratorSpec{
-					Engine:             ex.desired.Engine,
-					CertManagerVersion: ex.desired.Components.CertManager,
-					ACME:               ex.desired.ACME,
-					ControlPlane:       ex.cpState.PrivateAddress,
-				})
-				if oerr != nil {
-					host.Close()
-					return failStage(StageRemoveControlPlane, rm.Name, oerr)
-				}
-				emit(tell, Event{Kind: EventStepStart, Step: StepUninstallNode, Label: "Uninstalling"})
-				err := r.uninstallNode(ctx, o, host, rm.Node)
-				host.Close()
-				if err != nil {
-					emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: err})
-					if ex.shortcut {
-						return failStage(StageRemoveControlPlane, rm.Name, fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove --unreachable %s again", rm.Name, err, d.Cluster.Ref, rm.Name))
-					}
-					return failStage(StageRemoveControlPlane, rm.Name, fmt.Errorf("uninstalling from %s: %w", rm.Name, err))
-				}
-				emit(tell, Event{Kind: EventStepDone, Step: StepUninstallNode})
-			} else {
-				emit(tell, Event{Kind: EventWarn, WarningCode: WarnWithoutCPNodeLeftover, Subject: rm.Name, EngineType: ex.desired.Engine.Type})
-			}
+		if withoutCP {
+			emit(tell, Event{Kind: EventWarn, WarningCode: WarnWithoutCPNodeLeftover, Subject: rm.Name, EngineType: ex.desired.Engine.Type})
 		} else {
-			if cpServerLockLost == nil && len(plan.RemoveWorkers) > 0 && r.deps.NodeServer != nil {
+			hadServerState := serverReachable || stateNow.FromServer
+			if cpServerLock == nil && len(plan.RemoveWorkers) > 0 && r.deps.NodeServer != nil {
 				if srv, serr := getNodeServer(); serr != nil {
-					if !ex.unreachable || ex.plannedState.FromServer {
+					if orchestrator.IsLockLost(ctx, serr) {
+						return failStage(StageRemoveControlPlane, rm.Name, orchestrator.ErrLockLost)
+					}
+					if ctx.Err() != nil {
+						return failStage(StageRemoveControlPlane, rm.Name, context.Cause(ctx))
+					}
+					if !ex.unreachable || hadServerState {
 						return failStage(StageRemoveControlPlane, rm.Name, serr)
 					}
 				} else if srv != nil {
-					lost, release, closeOnly, lerr := acquireRemoveCPLock(ctx, srv, d.Cluster.Ref, ex.unreachable, ex.plannedState.FromServer)
+					handle, defErr, lerr := acquireRemoveCPLock(ctx, srv, d.Cluster.Ref, ex.unreachable, hadServerState)
 					if lerr != nil {
 						return failStage(StageRemoveControlPlane, rm.Name, lerr)
 					}
-					cpServerLockLost, cpServerLockRelease, cpServerLockClose = lost, release, closeOnly
+					if defErr != nil {
+						if _, ok, sErr := srv.ClusterSnapshot(ctx); sErr == nil && ok {
+							return failStage(StageRemoveControlPlane, rm.Name, defErr)
+						}
+					}
+					if handle.Lost != nil || handle.Confirm != nil || handle.Release != nil || handle.Close != nil {
+						h := handle
+						cpServerLock = &h
+						hadServerState = true
+					}
 					knownNow, kerr := clusterNodeNames(ctx, orch)
 					if kerr != nil {
 						if orchestrator.IsLockLost(ctx, kerr) {
@@ -1196,7 +1299,7 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 						if ctx.Err() != nil {
 							return failStage(StageRemoveControlPlane, rm.Name, context.Cause(ctx))
 						}
-						if !ex.unreachable || ex.plannedState.FromServer {
+						if !ex.unreachable || hadServerState {
 							return failStage(StageRemoveControlPlane, rm.Name, kerr)
 						}
 					} else {
@@ -1212,17 +1315,16 @@ func (r *Reconciler) Apply(ctx context.Context, plan *Plan, tell func(Event)) (O
 					}
 				}
 			}
-			if cpServerLockLost != nil {
-				select {
-				case <-cpServerLockLost:
-					return failStage(StageRemoveControlPlane, rm.Name, orchestrator.ErrLockLost)
-				default:
-				}
+			if err := confirmClusterLock(ctx, cpServerLock); err != nil {
+				return failStage(StageRemoveControlPlane, rm.Name, err)
 			}
 			emit(tell, Event{Kind: EventStepStart, Step: StepUninstallNode, Label: "Uninstalling"})
 			if err := r.uninstallNode(ctx, orch, cpClient, rm.Node); err != nil {
 				emit(tell, Event{Kind: EventStepFail, Step: StepUninstallNode, Err: err})
 				if ex.shortcut {
+					if ex.unreachable {
+						return failStage(StageRemoveControlPlane, rm.Name, fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove --unreachable %s again", rm.Name, err, d.Cluster.Ref, rm.Name))
+					}
 					return failStage(StageRemoveControlPlane, rm.Name, fmt.Errorf("uninstalling from %s: %w; run mooctl -c %s cluster node-remove %s again", rm.Name, err, d.Cluster.Ref, rm.Name))
 				}
 				return failStage(StageRemoveControlPlane, rm.Name, fmt.Errorf("uninstalling from %s: %w", rm.Name, err))

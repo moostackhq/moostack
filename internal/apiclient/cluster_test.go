@@ -535,4 +535,198 @@ func TestAcquireClusterLockLifecycleAndPartitions(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("confirm checks server ownership even while stream stays open", func(t *testing.T) {
+		confirmStatus := http.StatusNoContent
+		confirmBody := ""
+		releaseCh := make(chan struct{})
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-confirm\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-releaseCh:
+				case <-r.Context().Done():
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock/hold-confirm/confirm":
+				if confirmBody != "" {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.WriteHeader(confirmStatus)
+				_, _ = w.Write([]byte(confirmBody))
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/lock/hold-confirm":
+				select {
+				case <-releaseCh:
+				default:
+					close(releaseCh)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer func() {
+			select {
+			case <-releaseCh:
+			default:
+				close(releaseCh)
+			}
+			ts.Close()
+		}()
+
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatalf("AcquireClusterLock: %v", err)
+		}
+		defer lock.Close()
+
+		if err := lock.Confirm(t.Context()); err != nil {
+			t.Fatalf("Confirm(204) = %v, want nil", err)
+		}
+
+		confirmStatus = http.StatusServiceUnavailable
+		confirmBody = `{"code":"service_unavailable","message":"busy"}`
+		if err := lock.Confirm(t.Context()); err == nil || errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Confirm(503) = %v, want non-ErrLockLost error", err)
+		}
+
+		confirmStatus = http.StatusConflict
+		confirmBody = `{"code":"lock_lost","message":"cluster lock is no longer held"}`
+		if err := lock.Confirm(t.Context()); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Confirm(409 lock_lost) = %v, want ErrLockLost", err)
+		}
+		select {
+		case <-lock.Lost():
+		case <-time.After(time.Second):
+			t.Fatal("Lost() not closed after server reported lock_lost on Confirm")
+		}
+	})
+
+	t.Run("confirm cancels promptly when lock stream drops mid-request", func(t *testing.T) {
+		dropStream := make(chan struct{})
+		confirmStarted := make(chan struct{})
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-hang\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-dropStream:
+				case <-r.Context().Done():
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock/hold-hang/confirm":
+				close(confirmStarted)
+				<-r.Context().Done()
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatalf("AcquireClusterLock: %v", err)
+		}
+		defer lock.Close()
+
+		confirmErr := make(chan error, 1)
+		go func() {
+			confirmErr <- lock.Confirm(t.Context())
+		}()
+		<-confirmStarted
+		close(dropStream)
+		select {
+		case err := <-confirmErr:
+			if !errors.Is(err, orchestrator.ErrLockLost) {
+				t.Fatalf("Confirm on mid-request stream drop = %v, want ErrLockLost", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Confirm hung instead of cancelling when lock stream dropped")
+		}
+	})
+
+	t.Run("parent ctx ErrLockLost during Confirm does not close Lost or suppress Release DELETE", func(t *testing.T) {
+		releaseCh := make(chan struct{})
+		deleted := make(chan struct{}, 1)
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock":
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("event: acquired\ndata: {\"id\":\"hold-parent-lost\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-releaseCh:
+				case <-r.Context().Done():
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cluster/lock/hold-parent-lost/confirm":
+				<-r.Context().Done()
+			case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/cluster/lock/hold-parent-lost":
+				select {
+				case deleted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseCh:
+				default:
+					close(releaseCh)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer func() {
+			select {
+			case <-releaseCh:
+			default:
+				close(releaseCh)
+			}
+			ts.Close()
+		}()
+
+		client, err := apiclient.NewDirect(ts.URL, "tok", apiclient.CertFingerprint(ts.Certificate()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := client.AcquireClusterLock(t.Context(), "cluster.remove")
+		if err != nil {
+			t.Fatalf("AcquireClusterLock: %v", err)
+		}
+		parentCtx, cancelParent := context.WithCancelCause(t.Context())
+		cancelParent(orchestrator.ErrLockLost)
+		if err := lock.Confirm(parentCtx); !errors.Is(err, orchestrator.ErrLockLost) {
+			t.Fatalf("Confirm(parent ErrLockLost) = %v, want ErrLockLost", err)
+		}
+		select {
+		case <-lock.Lost():
+			t.Fatal("Lost() was closed despite SSE stream staying open")
+		default:
+		}
+		lock.Release()
+		select {
+		case <-deleted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Release() skipped DELETE after parent ctx ErrLockLost")
+		}
+	})
 }

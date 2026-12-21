@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +22,8 @@ const (
 	defaultLeaseTTL          = 30 * time.Second
 	defaultHeartbeatInterval = 10 * time.Second
 	finishStoreTimeout       = 10 * time.Second
+	flushPassTimeout         = 5 * time.Second
+	callFlushTimeout         = 2 * time.Second
 	maxSubscribers           = 64
 	maxPendingFinalizations  = 64
 )
@@ -29,6 +32,118 @@ var (
 	ErrManagerClosed      = errors.New("operation manager is closed")
 	ErrTooManySubscribers = errors.New("too many concurrent operation subscribers")
 )
+
+type opIDContextKey struct{}
+
+func withOperationID(ctx context.Context, opID string) context.Context {
+	return context.WithValue(ctx, opIDContextKey{}, opID)
+}
+
+func OperationID(ctx context.Context) string {
+	id, _ := ctx.Value(opIDContextKey{}).(string)
+	return id
+}
+
+type activeOperation struct {
+	lostCh          <-chan struct{}
+	loseLock        func()
+	mu              sync.Mutex
+	latestExpiresAt time.Time
+	renewed         chan struct{}
+}
+
+func newActiveOperation(expiresAt time.Time, lostCh <-chan struct{}, loseLock func()) *activeOperation {
+	return &activeOperation{
+		lostCh:          lostCh,
+		loseLock:        loseLock,
+		latestExpiresAt: expiresAt,
+		renewed:         make(chan struct{}, 1),
+	}
+}
+
+func (a *activeOperation) isLost() bool {
+	if a.lostCh == nil {
+		return false
+	}
+	select {
+	case <-a.lostCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *activeOperation) recordRenewal(exp time.Time) {
+	a.mu.Lock()
+	if exp.After(a.latestExpiresAt) {
+		a.latestExpiresAt = exp
+	}
+	a.mu.Unlock()
+	select {
+	case a.renewed <- struct{}{}:
+	default:
+	}
+}
+
+func (a *activeOperation) syncExpiresAt(cur time.Time) time.Time {
+	a.mu.Lock()
+	if a.latestExpiresAt.After(cur) {
+		cur = a.latestExpiresAt
+	}
+	a.mu.Unlock()
+	return cur
+}
+
+func (m *Manager) ConfirmOperationLock(ctx context.Context, opID string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if strings.TrimSpace(opID) == "" {
+		return store.ErrLockNotOwned
+	}
+	m.lifeMu.Lock()
+	if m.closed {
+		m.lifeMu.Unlock()
+		return ErrManagerClosed
+	}
+	m.wg.Add(1)
+	m.lifeMu.Unlock()
+	defer m.wg.Done()
+
+	m.activeMu.Lock()
+	active, ok := m.active[opID]
+	m.activeMu.Unlock()
+	if !ok || active.isLost() {
+		return store.ErrLockNotOwned
+	}
+
+	callCtx, cancelCall := context.WithCancel(ctx)
+	stopBase := context.AfterFunc(m.baseCtx, cancelCall)
+	updated, err := m.store.RenewOperationLock(callCtx, opID, m.bootID, m.now(), m.leaseTTL)
+	stopBase()
+	cancelCall()
+	if m.baseCtx.Err() != nil {
+		return ErrManagerClosed
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrLockNotOwned) {
+			active.loseLock()
+			return store.ErrLockNotOwned
+		}
+		return err
+	}
+	active.recordRenewal(updated.ExpiresAt)
+	m.activeMu.Lock()
+	cur, still := m.active[opID]
+	m.activeMu.Unlock()
+	if !still || cur != active || active.isLost() {
+		return store.ErrLockNotOwned
+	}
+	if m.baseCtx.Err() != nil {
+		return ErrManagerClosed
+	}
+	return nil
+}
 
 type Option func(*Manager)
 
@@ -102,6 +217,9 @@ type Manager struct {
 	flushSem         chan struct{}
 	pending          map[string]pendingFinalization
 	finalizerRunning bool
+
+	activeMu sync.Mutex
+	active   map[string]*activeOperation
 }
 
 func New(st store.Store, bootID string, opts ...Option) *Manager {
@@ -117,6 +235,7 @@ func New(st store.Store, bootID string, opts ...Option) *Manager {
 		subs:              map[string]map[*subscriber]struct{}{},
 		flushSem:          make(chan struct{}, 1),
 		pending:           map[string]pendingFinalization{},
+		active:            map[string]*activeOperation{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -251,7 +370,7 @@ func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(
 
 	lostCh := make(chan struct{})
 	var loseOnce sync.Once
-	runCtx, cancelRun := context.WithCancelCause(orchestrator.WithLock(ctx, lostCh))
+	runCtx, cancelRun := context.WithCancelCause(orchestrator.WithLock(withOperationID(ctx, res.Operation.ID), lostCh))
 	defer cancelRun(nil)
 	stopOnBase := context.AfterFunc(m.baseCtx, func() { cancelRun(ErrManagerClosed) })
 	defer stopOnBase()
@@ -263,11 +382,16 @@ func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(
 		})
 	}
 
+	active := newActiveOperation(res.Lock.ExpiresAt, lostCh, loseLock)
+	m.activeMu.Lock()
+	m.active[res.Operation.ID] = active
+	m.activeMu.Unlock()
+
 	hbStop := make(chan struct{})
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
-		m.heartbeatLoop(res.Operation.ID, res.Lock.ExpiresAt, hbStop, loseLock)
+		m.heartbeatLoop(res.Operation.ID, res.Lock.ExpiresAt, active, hbStop, loseLock)
 	}()
 
 	var runErr error
@@ -279,6 +403,10 @@ func (m *Manager) RunSyncRequest(ctx context.Context, req StartRequest, fn func(
 		}()
 		runErr = fn(runCtx)
 	}()
+
+	m.activeMu.Lock()
+	delete(m.active, res.Operation.ID)
+	m.activeMu.Unlock()
 
 	close(hbStop)
 	<-hbDone
@@ -322,7 +450,7 @@ func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn 
 
 	lostCh := make(chan struct{})
 	var loseOnce sync.Once
-	opCtx, cancelOp := context.WithCancelCause(orchestrator.WithLock(m.baseCtx, lostCh))
+	opCtx, cancelOp := context.WithCancelCause(orchestrator.WithLock(withOperationID(m.baseCtx, op.ID), lostCh))
 	defer cancelOp(nil)
 
 	loseLock := func() {
@@ -332,11 +460,16 @@ func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn 
 		})
 	}
 
+	active := newActiveOperation(lock.ExpiresAt, lostCh, loseLock)
+	m.activeMu.Lock()
+	m.active[op.ID] = active
+	m.activeMu.Unlock()
+
 	hbStop := make(chan struct{})
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
-		m.heartbeatLoop(op.ID, lock.ExpiresAt, hbStop, loseLock)
+		m.heartbeatLoop(op.ID, lock.ExpiresAt, active, hbStop, loseLock)
 	}()
 
 	handle := &Handle{
@@ -353,6 +486,10 @@ func (m *Manager) runOperation(op store.Operation, lock store.OperationLock, fn 
 		}()
 		runErr = fn(opCtx, handle)
 	}()
+
+	m.activeMu.Lock()
+	delete(m.active, op.ID)
+	m.activeMu.Unlock()
 
 	close(hbStop)
 	<-hbDone
@@ -459,7 +596,7 @@ func (m *Manager) enqueuePendingFinalization(p pendingFinalization) {
 }
 
 func (m *Manager) flushPendingForCall(ctx context.Context) {
-	flushCtx, cancelFlush := context.WithCancel(ctx)
+	flushCtx, cancelFlush := context.WithTimeout(ctx, callFlushTimeout)
 	stopOnBase := context.AfterFunc(m.baseCtx, cancelFlush)
 	m.flushPendingFinalizations(flushCtx)
 	stopOnBase()
@@ -548,14 +685,15 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 		return 0
 	})
 
+	passCtx, cancelPass := context.WithTimeout(ctx, flushPassTimeout)
+	defer cancelPass()
+
 	progressed := false
 	for _, p := range snapshot {
-		if ctx.Err() != nil {
+		if passCtx.Err() != nil {
 			break
 		}
-		callCtx, cancelCall := context.WithTimeout(ctx, 5*time.Second)
-		err := m.store.FinishOperation(callCtx, p.id, m.bootID, p.status, p.opErr, p.stages, p.at)
-		cancelCall()
+		err := m.store.FinishOperation(passCtx, p.id, m.bootID, p.status, p.opErr, p.stages, p.at)
 		if err == nil || errors.Is(err, store.ErrOperationNotRunning) || errors.Is(err, store.ErrNotFound) {
 			m.pendingMu.Lock()
 			delete(m.pending, p.id)
@@ -564,10 +702,16 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 			m.broadcast(p.id)
 			continue
 		}
-		relCtx, cancelRel := context.WithTimeout(ctx, 2*time.Second)
+		if passCtx.Err() != nil {
+			break
+		}
+		relCtx, cancelRel := context.WithTimeout(passCtx, 2*time.Second)
 		_ = m.store.ReleaseOperationLock(relCtx, p.id, m.bootID)
 		cancelRel()
-		break
+		if passCtx.Err() != nil {
+			break
+		}
+		continue
 	}
 
 	m.pendingMu.Lock()
@@ -576,7 +720,7 @@ func (m *Manager) flushPendingFinalizations(ctx context.Context) (bool, bool) {
 	return empty, progressed
 }
 
-func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan struct{}, loseLock func()) {
+func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, active *activeOperation, stop <-chan struct{}, loseLock func()) {
 	ticker := time.NewTicker(m.heartbeatInterval)
 	defer ticker.Stop()
 
@@ -590,6 +734,16 @@ func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan st
 		}
 	}()
 
+	resetExpiry := func(t *time.Timer, next time.Time) {
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		t.Reset(max(next.Sub(m.now()), time.Millisecond))
+	}
+
 	expiryTimer := time.NewTimer(max(expiresAt.Sub(m.now()), 0))
 	defer expiryTimer.Stop()
 
@@ -597,13 +751,20 @@ func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan st
 		select {
 		case <-stop:
 			return
+		case <-active.renewed:
+			if next := active.syncExpiresAt(expiresAt); next.After(expiresAt) {
+				expiresAt = next
+				resetExpiry(expiryTimer, expiresAt)
+			}
 		case <-expiryTimer.C:
+			expiresAt = active.syncExpiresAt(expiresAt)
 			if !expiresAt.After(m.now()) {
 				loseLock()
 				return
 			}
 			expiryTimer.Reset(max(expiresAt.Sub(m.now()), time.Millisecond))
 		case <-ticker.C:
+			expiresAt = active.syncExpiresAt(expiresAt)
 			rem := expiresAt.Sub(m.now())
 			if rem <= 0 {
 				loseLock()
@@ -618,17 +779,15 @@ func (m *Manager) heartbeatLoop(opID string, expiresAt time.Time, stop <-chan st
 				return
 			}
 			if err == nil {
-				expiresAt = updated.ExpiresAt
-				if !expiryTimer.Stop() {
-					select {
-					case <-expiryTimer.C:
-					default:
-					}
+				active.recordRenewal(updated.ExpiresAt)
+				expiresAt = active.syncExpiresAt(updated.ExpiresAt)
+				resetExpiry(expiryTimer, expiresAt)
+			} else {
+				expiresAt = active.syncExpiresAt(expiresAt)
+				if !expiresAt.After(m.now()) {
+					loseLock()
+					return
 				}
-				expiryTimer.Reset(max(expiresAt.Sub(m.now()), time.Millisecond))
-			} else if !expiresAt.After(m.now()) {
-				loseLock()
-				return
 			}
 		}
 	}

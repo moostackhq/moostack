@@ -1393,11 +1393,14 @@ func TestClusterLockHoldBlocksMutationsAndReleasesCleanly(t *testing.T) {
 		want   int
 	}{
 		{http.MethodPost, "/api/v1/cluster/lock", `{}`, "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/v1/cluster/lock/abc/confirm", "", "", http.StatusUnauthorized},
 		{http.MethodDelete, "/api/v1/cluster/lock/abc", "", "", http.StatusUnauthorized},
 		{http.MethodPost, "/api/v1/cluster/lock", `{"kind":"bad.kind"}`, tok, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/cluster/lock", `{"unknown":true}`, tok, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/cluster/lock", `{"kind":"cluster.remove"} trailing`, tok, http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/cluster/lock", `{"kind":"cluster.remove"}` + strings.Repeat(" ", 70<<10), tok, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, "/api/v1/cluster/lock/nonexistent/confirm", "", tok, http.StatusConflict},
+		{http.MethodPost, "/api/v1/cluster/lock/%20%20/confirm", "", tok, http.StatusBadRequest},
 		{http.MethodDelete, "/api/v1/cluster/lock/nonexistent", "", tok, http.StatusNotFound},
 		{http.MethodDelete, "/api/v1/cluster/lock/%20%20", "", tok, http.StatusBadRequest},
 	} {
@@ -1477,8 +1480,14 @@ func TestClusterLockHoldBlocksMutationsAndReleasesCleanly(t *testing.T) {
 		t.Fatalf("BootstrapCluster(CheckLockOnly) while lock held = (%d, %+v), want (409, lock_held)", code, errResp)
 	}
 
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/lock/"+holdID+"/confirm", nil, nil); code != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/cluster/lock/%s/confirm while held = %d, want 204", holdID, code)
+	}
 	if code := apiJSON(t, ts, tok, http.MethodDelete, "/api/v1/cluster/lock/"+holdID, nil, nil); code != http.StatusNoContent {
 		t.Fatalf("DELETE /api/v1/cluster/lock/%s = %d, want 204", holdID, code)
+	}
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/lock/"+holdID+"/confirm", nil, &errResp); code != http.StatusConflict || errResp.Code != "lock_lost" {
+		t.Fatalf("POST /api/v1/cluster/lock/%s/confirm after release = (%d, %+v), want (409, lock_lost)", holdID, code, errResp)
 	}
 	if _, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("operation lock still held after DELETE: err=%v", err)
@@ -1511,11 +1520,68 @@ func TestClusterLockHoldBlocksMutationsAndReleasesCleanly(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := st.GetOperationLock(t.Context()); errors.Is(err, store.ErrNotFound) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := st.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("operation lock was not released after abrupt client disconnect")
+	}
+
+	stealCtx, cancelSteal := context.WithCancel(t.Context())
+	defer cancelSteal()
+	req3, _ := http.NewRequestWithContext(stealCtx, http.MethodPost, ts.URL+"/api/v1/cluster/lock", strings.NewReader(`{"kind":"cluster.remove"}`))
+	req3.Header.Set("Authorization", "Bearer "+tok)
+	req3.Header.Set("Content-Type", "application/json")
+	resp3, err := ts.Client().Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK {
+		t.Fatalf("third POST /api/v1/cluster/lock = %d, want 200", resp3.StatusCode)
+	}
+	var holdID3 string
+	sc3 := bufio.NewScanner(resp3.Body)
+	for sc3.Scan() {
+		line := sc3.Text()
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			var p struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(data)), &p) == nil && p.ID != "" {
+				holdID3 = p.ID
+			}
+		}
+		if line == "" && holdID3 != "" {
+			break
+		}
+	}
+	if holdID3 == "" {
+		t.Fatal("missing holdID3")
+	}
+	lockRec, err := st.GetOperationLock(t.Context())
+	if err != nil {
+		t.Fatalf("GetOperationLock: %v", err)
+	}
+	if err := st.ReleaseOperationLock(t.Context(), lockRec.OperationID, lockRec.BootID); err != nil {
+		t.Fatalf("ReleaseOperationLock(steal): %v", err)
+	}
+	if code := apiJSON(t, ts, tok, http.MethodPost, "/api/v1/cluster/lock/"+holdID3+"/confirm", nil, &errResp); code != http.StatusConflict || errResp.Code != "lock_lost" {
+		t.Fatalf("confirm after underlying SQLite lease lost = (%d, %+v), want (409, lock_lost)", code, errResp)
+	}
+	deadlineOp := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineOp) {
+		opRec, oerr := st.GetOperation(t.Context(), lockRec.OperationID)
+		if oerr == nil && opRec.Status.Terminal() {
+			if opRec.Status != store.OpFailed {
+				t.Fatalf("lost-lock cluster.remove op status = %q, want failed", opRec.Status)
+			}
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatal("operation lock was not released after abrupt client disconnect")
+	t.Fatalf("lost-lock cluster.remove op %s did not reach failed terminal state", lockRec.OperationID)
 }
 
 func FuzzClusterLockAPI(f *testing.F) {
@@ -1552,6 +1618,20 @@ func FuzzClusterLockAPI(f *testing.F) {
 		resp.Body.Close()
 		if resp.StatusCode >= 500 {
 			t.Fatalf("POST /api/v1/cluster/lock returned %d for body=%q", resp.StatusCode, string(body))
+		}
+
+		confReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/cluster/lock/"+url.PathEscape(id)+"/confirm", nil)
+		if err != nil {
+			return
+		}
+		confReq.Header.Set("Authorization", "Bearer "+tok)
+		confRes, err := ts.Client().Do(confReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		confRes.Body.Close()
+		if confRes.StatusCode >= 500 {
+			t.Fatalf("POST /api/v1/cluster/lock/%q/confirm returned %d", id, confRes.StatusCode)
 		}
 
 		delReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, ts.URL+"/api/v1/cluster/lock/"+url.PathEscape(id), nil)

@@ -595,24 +595,25 @@ func TestNodeRemoveWithoutControlPlaneUninstallFailureHintsRunnableFlags(t *test
 	c.orch.onUninstall = nil
 	mustRun(t, c, home, "cluster", "node-remove", "--unreachable", "node2")
 
-	c.hosts["root@h1"].unreachable = false
-	c.orch.onUninstall = func(string) error { return errors.New("exit 4") }
+	c2, home2 := fakeProd(t)
+	mustRun(t, c2, home2, "cluster", "node-add", "root@h1")
+	c2.orch.onUninstall = func(string) error { return errors.New("exit 4") }
 	dials := 0
 	var buf bytes.Buffer
-	env := fakeEnvFor(c, home, &buf)
+	env := fakeEnvFor(c2, home2, &buf)
 	env.Connect = func(ctx context.Context, target string, key ssh.PublicKey) (remote, ssh.PublicKey, error) {
 		dials++
 		if dials == 1 {
 			return nil, nil, fmt.Errorf("connecting to %s: no route to host", target)
 		}
-		return c.connect(ctx, target, key)
+		return c2.connect(ctx, target, key)
 	}
 	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"})
 	wantLast := "uninstalling from node1: exit 4; run mooctl -c prod cluster node-remove --unreachable node1 again"
 	if err == nil || err.Error() != wantLast {
 		t.Fatalf("last node uninstall fail without CP = %v, want %q\n%s", err, wantLast, buf.String())
 	}
-	c.orch.onUninstall = nil
+	c2.orch.onUninstall = nil
 	dials = 0
 	if err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "cluster", "node-remove", "--unreachable", "--yes", "node1"}); err != nil {
 		t.Fatalf("rerunning hinted command: %v\n%s", err, buf.String())

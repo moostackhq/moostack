@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/store"
 )
@@ -40,6 +41,83 @@ func (l *ClusterLock) Lost() <-chan struct{} {
 		return nil
 	}
 	return l.lost
+}
+
+func (l *ClusterLock) Confirm(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	select {
+	case <-l.lost:
+		return orchestrator.ErrLockLost
+	case <-l.done:
+		if !l.closed.Load() && !l.releasing.Load() {
+			l.markLost()
+		}
+		return orchestrator.ErrLockLost
+	default:
+	}
+	if l.closed.Load() || l.releasing.Load() || l.id == "" {
+		return orchestrator.ErrLockLost
+	}
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	var streamLost atomic.Bool
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-l.lost:
+			streamLost.Store(true)
+			cancelReq(orchestrator.ErrLockLost)
+		case <-l.done:
+			streamLost.Store(true)
+			cancelReq(orchestrator.ErrLockLost)
+		case <-reqCtx.Done():
+		}
+	}()
+	err := l.client.doJSON(reqCtx, http.MethodPost, "/api/v1/cluster/lock/"+url.PathEscape(l.id)+"/confirm", nil, nil)
+	cancelReq(nil)
+	<-watchDone
+	if streamLost.Load() {
+		if !l.closed.Load() && !l.releasing.Load() {
+			l.markLost()
+		}
+		return orchestrator.ErrLockLost
+	}
+	if err != nil {
+		if se, ok := errors.AsType[*StatusError](err); ok && se.Code == "lock_lost" {
+			l.markLost()
+			return orchestrator.ErrLockLost
+		}
+		select {
+		case <-l.lost:
+			return orchestrator.ErrLockLost
+		case <-l.done:
+			if !l.closed.Load() && !l.releasing.Load() {
+				l.markLost()
+			}
+			return orchestrator.ErrLockLost
+		default:
+		}
+		if orchestrator.IsLockLost(ctx, err) {
+			return orchestrator.ErrLockLost
+		}
+		return err
+	}
+	select {
+	case <-l.lost:
+		return orchestrator.ErrLockLost
+	case <-l.done:
+		if !l.closed.Load() && !l.releasing.Load() {
+			l.markLost()
+		}
+		return orchestrator.ErrLockLost
+	default:
+	}
+	if l.closed.Load() || l.releasing.Load() {
+		return orchestrator.ErrLockLost
+	}
+	return nil
 }
 
 func (l *ClusterLock) markLost() {

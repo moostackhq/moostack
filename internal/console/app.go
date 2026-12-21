@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
@@ -49,6 +50,14 @@ func (a appView) ZeroRunningAlert() string {
 	return fmt.Sprintf("No running containers (%d desired replicas).", a.Want)
 }
 
+const removePlanTimeout = 5 * time.Second
+
+func (c *Console) planRemoveApp(ctx context.Context, ref model.AppRef) (RemoveAppPlan, error) {
+	planCtx, cancel := context.WithTimeout(ctx, removePlanTimeout)
+	defer cancel()
+	return c.apps.PlanRemoveApp(planCtx, ref)
+}
+
 func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 	if !c.hasSession(r) {
 		http.Redirect(w, r, "/console/login", http.StatusSeeOther)
@@ -74,7 +83,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 	)
 	validRef := model.CheckName(projectName) == nil && model.CheckName(envName) == nil && model.CheckName(appName) == nil
 	if c.apps != nil && validRef {
-		rmPlan, rmErr = c.apps.PlanRemoveApp(ctx, ref)
+		rmPlan, rmErr = c.planRemoveApp(ctx, ref)
 		if r.Context().Err() != nil {
 			return
 		}
@@ -134,7 +143,7 @@ func (c *Console) handleApp(w http.ResponseWriter, r *http.Request) {
 
 	if c.apps != nil {
 		if !validRef {
-			rmPlan, rmErr = c.apps.PlanRemoveApp(ctx, ref)
+			rmPlan, rmErr = c.planRemoveApp(ctx, ref)
 			if r.Context().Err() != nil {
 				return
 			}
