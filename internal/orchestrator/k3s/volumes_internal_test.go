@@ -689,6 +689,10 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(v)
 			}
 			if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+				if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+					write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+					return
+				}
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				if meta, ok := body["metadata"].(map[string]any); ok {
@@ -700,6 +704,9 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 					}
 				}
 				switch r.URL.Path {
+				case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+					write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+					return
 				case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
 					gotPVC = body
 					pvcMethod = r.Method
@@ -824,6 +831,8 @@ func TestDeployVolumeSSAOnlineResizeAndExplicitStorageClass(t *testing.T) {
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
 			case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
 				write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
+			case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+				write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
 			case "/apis/storage.k8s.io/v1/storageclasses":
 				write(200, storagev1.StorageClassList{Items: []storagev1.StorageClass{{
 					ObjectMeta: metav1.ObjectMeta{
@@ -1241,6 +1250,10 @@ func TestDeployOfflineResizeScalesDownWaitsDetachAndExpands(t *testing.T) {
 		write := func(code int, v any) {
 			w.WriteHeader(code)
 			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+			write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+			return
 		}
 		if r.Method == http.MethodPut && r.URL.Path == "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web" {
 			var dep appsv1.Deployment
@@ -1757,6 +1770,10 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 				}
 			}
 			if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+				if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+					write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+					return
+				}
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				if meta, ok := body["metadata"].(map[string]any); ok {
@@ -1768,6 +1785,9 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 					}
 				}
 				switch r.URL.Path {
+				case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+					write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+					return
 				case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
 					if !backupSuspended {
 						t.Errorf("PVC patched while CronJob backup was not suspended")
@@ -1880,6 +1900,8 @@ func TestDeployOfflineResizeSuspendsAndRestoresCronJobs(t *testing.T) {
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
 			case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
 				write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
+			case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+				write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
 			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims":
 				write(200, corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: []corev1.PersistentVolumeClaim{existingPVC}})
 			case "/api/v1/namespaces/acme-prod-shop/persistentvolumeclaims/data":
@@ -2187,6 +2209,10 @@ func TestDeployOfflineResizeRecoveryUnsuspendsCronJob(t *testing.T) {
 			w.WriteHeader(code)
 			_ = json.NewEncoder(w).Encode(v)
 		}
+		if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+			write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+			return
+		}
 		if r.Method == http.MethodPut {
 			switch r.URL.Path {
 			case "/apis/apps/v1/namespaces/acme-prod-shop/deployments/web":
@@ -2488,6 +2514,10 @@ func TestDeployOfflineResizeRollbackRestoresRemovedDeployment(t *testing.T) {
 			w.WriteHeader(code)
 			_ = json.NewEncoder(w).Encode(v)
 		}
+		if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+			write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+			return
+		}
 		if r.Method == http.MethodPut {
 			var dep appsv1.Deployment
 			_ = json.NewDecoder(r.Body).Decode(&dep)
@@ -2727,6 +2757,10 @@ func TestDeployOfflineResizeRefreshesNewlyBoundPVBeforeDetachAndExpansionWait(t 
 		write := func(code int, v any) {
 			w.WriteHeader(code)
 			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+			write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+			return
 		}
 		if r.Method == http.MethodPut {
 			var dep appsv1.Deployment
@@ -3023,6 +3057,10 @@ func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
 				return
 			}
 			if r.Method == http.MethodPatch || r.Method == http.MethodPost {
+				if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+					write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+					return
+				}
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				if m, ok := body["metadata"].(map[string]any); ok {
@@ -3140,6 +3178,8 @@ func TestDeployOfflineResizeIgnoresStaleFileSystemResizePending(t *testing.T) {
 				write(200, networkingv1.NetworkPolicyList{TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicyList"}})
 			case "/apis/rbac.authorization.k8s.io/v1/namespaces/acme-prod-shop/rolebindings":
 				write(200, map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBindingList", "items": []any{}})
+			case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+				write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
 			case "/apis/storage.k8s.io/v1/volumeattachments":
 				write(200, storagev1.VolumeAttachmentList{})
 			case "/apis/storage.k8s.io/v1/storageclasses":
@@ -3300,6 +3340,10 @@ func TestDeployOfflineResizeRetriesConflictOnScaleDownAndCronSuspend(t *testing.
 		write := func(code int, v any) {
 			w.WriteHeader(code)
 			_ = json.NewEncoder(w).Encode(v)
+		}
+		if r.URL.Path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
+			write(201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+			return
 		}
 		if r.Method == http.MethodPut {
 			switch r.URL.Path {

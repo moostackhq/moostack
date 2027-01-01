@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -975,7 +977,8 @@ func inspectMultiArchOCITar(t *testing.T, tarBytes []byte, wantRevision, wantVer
 		}
 
 		var gotBin string
-		var binMode, licMode int64
+		var gotCACerts []byte
+		var binMode, licMode, caMode int64
 		for _, layer := range mf.Layers {
 			zr, err := gzip.NewReader(bytes.NewReader(blobs[layer.Digest]))
 			if err != nil {
@@ -998,6 +1001,14 @@ func inspectMultiArchOCITar(t *testing.T, tarBytes []byte, wantRevision, wantVer
 					binMode = hdr.Mode & 0o777
 				case "LICENSE":
 					licMode = hdr.Mode & 0o777
+				case "etc/ssl/certs/ca-certificates.crt":
+					b, _ := io.ReadAll(ltr)
+					gotCACerts = b
+					caMode = hdr.Mode & 0o777
+				case "etc", "etc/", "etc/ssl", "etc/ssl/", "etc/ssl/certs", "etc/ssl/certs/":
+					if hdr.Mode&0o005 != 0o005 {
+						t.Errorf("linux/%s parent directory %q mode %04o is not world-traversable for uid 65532", arch, p, hdr.Mode&0o777)
+					}
 				}
 			}
 			_ = zr.Close()
@@ -1008,8 +1019,77 @@ func inspectMultiArchOCITar(t *testing.T, tarBytes []byte, wantRevision, wantVer
 		if licMode != 0o644 {
 			t.Errorf("linux/%s LICENSE mode = %04o, want 0644", arch, licMode)
 		}
+		if len(gotCACerts) == 0 || caMode&0o004 == 0 || caMode&0o022 != 0 {
+			t.Errorf("linux/%s /etc/ssl/certs/ca-certificates.crt = (%d bytes, mode %04o), want non-empty world-readable non-group/world-writable", arch, len(gotCACerts), caMode)
+		} else {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(gotCACerts) {
+				t.Errorf("linux/%s /etc/ssl/certs/ca-certificates.crt contains no valid PEM certificates", arch)
+			}
+			certCount := 0
+			for rest := gotCACerts; len(rest) > 0; {
+				var blk *pem.Block
+				blk, rest = pem.Decode(rest)
+				if blk == nil {
+					break
+				}
+				if blk.Type == "CERTIFICATE" {
+					certCount++
+				}
+			}
+			if certCount < 50 {
+				t.Errorf("linux/%s /etc/ssl/certs/ca-certificates.crt has %d certificates, want >= 50 public roots", arch, certCount)
+			}
+		}
 	}
 	if !seenArch["amd64"] || !seenArch["arm64"] {
 		t.Errorf("seen architectures = %v, want amd64 and arm64", seenArch)
+	}
+}
+
+func TestServerDockerfilePinsCertStageAndCopiesCABundle(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "cmd", "server", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	trustedCertStageRe := regexp.MustCompile(`^FROM\s+--platform=\$BUILDPLATFORM\s+gcr\.io/distroless/static-debian12:nonroot@sha256:[0-9a-f]{64}\s+AS\s+certs$`)
+	copyCARe := regexp.MustCompile(`^COPY\s+--from=certs\s+/etc/ssl/certs/ca-certificates\.crt\s+/etc/ssl/certs/ca-certificates\.crt$`)
+	var (
+		stages       []string
+		inFinalStage bool
+		hasCopyCA    bool
+	)
+	for i, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		if strings.HasPrefix(upper, "RUN ") {
+			t.Errorf("cmd/server/Dockerfile:%d must not contain RUN instructions (breaks non-QEMU multi-arch build): %s", i+1, line)
+		}
+		if strings.HasPrefix(upper, "FROM ") {
+			if strings.EqualFold(line, "FROM scratch") {
+				stages = append(stages, "scratch")
+				inFinalStage = true
+				continue
+			}
+			if !trustedCertStageRe.MatchString(line) {
+				t.Errorf("cmd/server/Dockerfile:%d non-scratch FROM must be a trusted digest-pinned distroless certs stage: %s", i+1, line)
+			}
+			stages = append(stages, "certs")
+			inFinalStage = false
+			continue
+		}
+		if inFinalStage && copyCARe.MatchString(line) {
+			hasCopyCA = true
+		}
+	}
+	if len(stages) != 2 || stages[0] != "certs" || stages[1] != "scratch" {
+		t.Errorf("cmd/server/Dockerfile stage order = %v, want [certs scratch]", stages)
+	}
+	if !hasCopyCA {
+		t.Error("cmd/server/Dockerfile final scratch stage missing COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt")
 	}
 }

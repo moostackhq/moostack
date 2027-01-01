@@ -116,26 +116,6 @@ func validateAppRefForSecrets(appRef model.AppRef) error {
 	return nil
 }
 
-func verifySecretStoreSafeBeforeUnlock(clusterDir string, info SecretStoreInfo) error {
-	if info.InCluster {
-		if err := checkNoSymlinkUnderClusterSecrets(clusterDir, filepath.Dir(info.Path)); err != nil {
-			return err
-		}
-		fi, err := os.Lstat(info.Path)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink %s inside cluster secrets directory", info.Path)
-		}
-		return nil
-	}
-	return checkLocalBrokenSymlink(info.Path, info.PlanLabel)
-}
-
 func resolveLocalSecretPath(appDir, raw string) string {
 	if filepath.IsAbs(raw) {
 		return raw
@@ -236,9 +216,13 @@ func ResolveSecretStore(appDir string, d *clusterdir.Dir, appRef model.AppRef, o
 			}
 			if _, err := os.Stat(p); err != nil {
 				if errors.Is(err, os.ErrNotExist) {
+					clusterRef := ""
+					if d != nil {
+						clusterRef = d.Cluster.Ref
+					}
 					return SecretStoreInfo{}, &NoSecretStoreError{
 						AppRef:     appRef,
-						ClusterRef: d.Cluster.Ref,
+						ClusterRef: clusterRef,
 						Override:   override,
 					}
 				}
@@ -250,6 +234,9 @@ func ResolveSecretStore(appDir string, d *clusterdir.Dir, appRef model.AppRef, o
 				PlanLabel: override.Raw,
 				CmdTarget: override.Raw,
 			}, nil
+		}
+		if d == nil {
+			return SecretStoreInfo{}, errors.New("cluster directory is required")
 		}
 		rel, exists, err := resolveClusterStoreRel(d.Path, *override)
 		if err != nil {
@@ -275,6 +262,9 @@ func ResolveSecretStore(appDir string, d *clusterdir.Dir, appRef model.AppRef, o
 
 	if err := validateAppRefForSecrets(appRef); err != nil {
 		return SecretStoreInfo{}, err
+	}
+	if d == nil {
+		return SecretStoreInfo{}, errors.New("cluster directory is required")
 	}
 
 	localYAMLName := fmt.Sprintf("secrets.%s.enc.yaml", appRef.Environment)

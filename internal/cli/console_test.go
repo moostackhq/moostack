@@ -220,12 +220,13 @@ func TestConsoleFailsWhenATokenCantBeRead(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	c.orch.Fail("ConsoleToken", errors.New("the console isn't running"))
+	hostsBefore := c.orch.hosts
 	stdout, _, opened, err := consoleOn(t, c, home, nil)
 	if err == nil || err.Error() != "getting a login token: the console isn't running" || stdout != "" || len(opened) != 0 {
 		t.Errorf("mooctl console without a token: %v, printed %q, opened %q", err, stdout, opened)
 	}
-	if got := c.orch.made(""); !slices.Equal(got[len(got)-1:], []string{"ConsoleToken"}) || c.orch.hosts != 1 {
-		t.Errorf("the calls to the orchestrator ended with %q, through %d control plane connections; want ConsoleToken alone, through one", got, c.orch.hosts)
+	if got := c.orch.made(""); !slices.Equal(got[len(got)-1:], []string{"ConsoleToken"}) || c.orch.hosts-hostsBefore != 1 {
+		t.Errorf("the calls to the orchestrator ended with %q, through %d control plane connections; want ConsoleToken alone, through one", got, c.orch.hosts-hostsBefore)
 	}
 }
 

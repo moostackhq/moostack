@@ -12,6 +12,7 @@ import (
 	neturl "net/url"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/urfave/cli/v3"
@@ -47,7 +48,7 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	cp, ok, err := d.ControlPlane()
+	cp, ok, err := resolveControlPlaneSSH(ctx, env, d, true)
 	if err != nil {
 		return err
 	}
@@ -61,9 +62,30 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	defer cpClient.Close()
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		step.Fail()
+		return err
+	}
 	address := cp.PrivateAddress
 	if cp.PublicAddress.IsValid() {
 		address = cp.PublicAddress
+	}
+	if !address.IsValid() {
+		if nodes, nerr := orch.Nodes(ctx); nerr == nil {
+			for _, n := range nodes {
+				if n.Name == cp.Name || n.ControlPlane {
+					if a, aerr := netip.ParseAddr(strings.TrimSpace(n.PublicAddress)); aerr == nil {
+						address = a.Unmap()
+						break
+					}
+					if a, aerr := netip.ParseAddr(strings.TrimSpace(n.Address)); aerr == nil {
+						address = a.Unmap()
+						break
+					}
+				}
+			}
+		}
 	}
 	url := consoleURL(address)
 	if d.Cluster.Domain != "" {
@@ -83,10 +105,6 @@ func console(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	step.Done()
-	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
-	if err != nil {
-		return err
-	}
 	step = r.Step("Getting a login token")
 	token, err := orch.ConsoleToken(ctx)
 	if err != nil {

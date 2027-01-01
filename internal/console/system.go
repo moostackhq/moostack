@@ -49,9 +49,10 @@ func (c *Console) handleSystem(w http.ResponseWriter, r *http.Request) {
 
 	render(w, http.StatusOK, "system.html", systemPage{
 		shell: shell{
-			Title:   "System",
-			Section: sectionSystem,
-			Drawer:  buildDrawer(envs, "", ""),
+			Title:            "System",
+			Section:          sectionSystem,
+			Drawer:           buildDrawer(envs, "", ""),
+			CanManageCluster: c.cluster != nil,
 		},
 		Containers: buildRunningContainers(system),
 	})

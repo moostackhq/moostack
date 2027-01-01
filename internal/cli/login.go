@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/urfave/cli/v3"
@@ -37,6 +38,9 @@ func loginCommand(env Env) *cli.Command {
 func (e Env) moostackConfigDir() (string, error) {
 	if e.ConfigDir != "" {
 		return e.ConfigDir, nil
+	}
+	if e.Root != "" {
+		return filepath.Dir(e.Root), nil
 	}
 	return apiclient.DefaultConfigDir()
 }

@@ -11,30 +11,20 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 )
 
-type GenerationStatus struct {
-	Checked       bool
-	AppliedCommit string
-	ValidCommit   bool
-	IsAncestor    bool
-	ReadErr       error
-}
-
 type DriftInput struct {
 	Desired      clusterdir.Cluster
-	State        clusterdir.State
+	State        State
 	HasState     bool
 	Live         model.ClusterState
 	LiveNodes    []model.NodeState
 	HasLive      bool
 	StorageSpecs []model.StorageProviderSpec
-	Generation   GenerationStatus
 }
 
 type DriftCategory int
 
 const (
-	DriftGeneration DriftCategory = iota
-	DriftEngine
+	DriftEngine DriftCategory = iota
 	DriftNode
 	DriftComponent
 	DriftFeature
@@ -46,10 +36,7 @@ const (
 type DriftKind int
 
 const (
-	DriftGenerationReadFailed DriftKind = iota
-	DriftGenerationInvalid
-	DriftGenerationBehind
-	DriftMissingOnCluster
+	DriftMissingOnCluster DriftKind = iota
 	DriftMissingInDir
 	DriftNodeEngineVersion
 	DriftNodeRoleMismatch
@@ -114,29 +101,6 @@ func (d Drift) IsEmpty() bool {
 func DetectDrift(in DriftInput) Drift {
 	var items []DriftItem
 
-	if in.Generation.Checked {
-		switch {
-		case in.Generation.ReadErr != nil:
-			items = append(items, DriftItem{
-				Category: DriftGeneration,
-				Kind:     DriftGenerationReadFailed,
-				Err:      in.Generation.ReadErr,
-			})
-		case in.Generation.AppliedCommit != "" && !in.Generation.ValidCommit:
-			items = append(items, DriftItem{
-				Category: DriftGeneration,
-				Kind:     DriftGenerationInvalid,
-				Live:     in.Generation.AppliedCommit,
-			})
-		case in.Generation.AppliedCommit != "" && !in.Generation.IsAncestor:
-			items = append(items, DriftItem{
-				Category: DriftGeneration,
-				Kind:     DriftGenerationBehind,
-				Live:     in.Generation.AppliedCommit,
-			})
-		}
-	}
-
 	if in.HasLive && len(in.LiveNodes) > 0 || (in.HasLive && len(in.State.Nodes) > 0) {
 		for _, n := range in.State.Nodes {
 			i := slices.IndexFunc(in.LiveNodes, func(seen model.NodeState) bool { return seen.Name == n.Name })
@@ -186,7 +150,7 @@ func DetectDrift(in DriftInput) Drift {
 			}
 		}
 		for _, seen := range in.LiveNodes {
-			if !slices.ContainsFunc(in.State.Nodes, func(n clusterdir.Node) bool { return n.Name == seen.Name }) {
+			if !slices.ContainsFunc(in.State.Nodes, func(n Node) bool { return n.Name == seen.Name }) {
 				items = append(items, DriftItem{
 					Category: DriftNode,
 					Kind:     DriftMissingInDir,
@@ -337,7 +301,7 @@ func DetectDrift(in DriftInput) Drift {
 		}
 	}
 
-	stateByName := make(map[string]clusterdir.Node, len(in.State.Nodes))
+	stateByName := make(map[string]Node, len(in.State.Nodes))
 	for _, n := range in.State.Nodes {
 		stateByName[n.Name] = n
 	}
@@ -370,7 +334,7 @@ func DetectDrift(in DriftInput) Drift {
 				Immutable: true,
 			})
 		}
-		if decl.Target != st.Target {
+		if decl.Target != "" && decl.Target != st.Target {
 			items = append(items, DriftItem{
 				Category: DriftNode,
 				Kind:     DriftNodeTargetChanged,
@@ -383,6 +347,9 @@ func DetectDrift(in DriftInput) Drift {
 	if in.HasState {
 		for _, st := range in.State.Nodes {
 			if _, ok := in.Desired.Nodes[st.Name]; !ok {
+				if !st.ControlPlane && st.Target == "" {
+					continue
+				}
 				items = append(items, DriftItem{
 					Category: DriftNode,
 					Kind:     DriftNodeRemovedFromDesired,
@@ -602,13 +569,10 @@ func DetectDrift(in DriftInput) Drift {
 }
 
 type driftPolicy struct {
-	allowDomain            bool
-	excludeStorageProvider string
-	allowStorageNotReady   bool
-	allowNotReadyProvider  string
+	allowStorageNotReady bool
 }
 
-func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State, hasState bool) error {
+func checkClusterVsStateDrift(desired clusterdir.Cluster, state State, hasState bool) error {
 	ref := desired.Ref
 	if !hasState {
 		if len(desired.Nodes) > 0 {
@@ -673,7 +637,7 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 			}
 		}
 	}
-	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
+	stateByName := make(map[string]Node, len(state.Nodes))
 	for _, n := range state.Nodes {
 		stateByName[n.Name] = n
 	}
@@ -681,13 +645,16 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 		decl := desired.Nodes[name]
 		stNode, ok := stateByName[name]
 		if !ok {
+			if decl.Target == "" && !decl.ControlPlane {
+				continue
+			}
 			return &DriftError{
 				Ref:     ref,
 				Items:   []DriftItem{{Category: DriftNode, Kind: DriftNodeDeclaredUnprovisioned, Subject: name}},
 				Message: fmt.Sprintf("cluster.yaml has unapplied node %s; run mooctl -c %s cluster apply first", name, ref),
 			}
 		}
-		if decl.Target != stNode.Target {
+		if decl.Target != "" && decl.Target != stNode.Target {
 			return &DriftError{
 				Ref:     ref,
 				Items:   []DriftItem{{Category: DriftNode, Kind: DriftNodeTargetChanged, Subject: name, Recorded: stNode.Target, Desired: decl.Target}},
@@ -711,6 +678,9 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 	}
 	for _, stNode := range state.Nodes {
 		if _, ok := desired.Nodes[stNode.Name]; !ok {
+			if !stNode.ControlPlane && stNode.Target == "" {
+				continue
+			}
 			return &DriftError{
 				Ref:     ref,
 				Items:   []DriftItem{{Category: DriftNode, Kind: DriftNodeRemovedFromDesired, Subject: stNode.Name}},
@@ -721,7 +691,7 @@ func checkClusterVsStateDrift(desired clusterdir.Cluster, state clusterdir.State
 	return nil
 }
 
-func checkLiveDrift(desired clusterdir.Cluster, state clusterdir.State, hasState bool, live model.ClusterState, specs []model.StorageProviderSpec, policy driftPolicy) error {
+func checkLiveDrift(desired clusterdir.Cluster, state State, hasState bool, live model.ClusterState, specs []model.StorageProviderSpec, policy driftPolicy) error {
 	drift := DetectDrift(DriftInput{
 		Desired:      desired,
 		State:        state,
@@ -764,22 +734,17 @@ func checkLiveDrift(desired clusterdir.Cluster, state clusterdir.State, hasState
 				Message: fmt.Sprintf("cluster.yaml has unapplied ACME drift; run mooctl -c %s cluster apply first", ref),
 			}
 		case DriftDomain:
-			if !policy.allowDomain {
-				return &DriftError{
-					Ref:     ref,
-					Items:   []DriftItem{item},
-					Message: fmt.Sprintf("cluster.yaml has unapplied domain drift; run mooctl -c %s cluster apply first", ref),
-				}
+			return &DriftError{
+				Ref:     ref,
+				Items:   []DriftItem{item},
+				Message: fmt.Sprintf("cluster.yaml has unapplied domain drift; run mooctl -c %s cluster apply first", ref),
 			}
 		case DriftStorage:
 			if isBuiltInStorageProvider(item.Provider, specByName) {
 				continue
 			}
-			if policy.excludeStorageProvider != "" && item.Provider == policy.excludeStorageProvider {
-				continue
-			}
 			if item.Kind == DriftStorageProviderNotReady || item.Kind == DriftStorageBackendNotReady {
-				if policy.allowStorageNotReady || (policy.allowNotReadyProvider != "" && item.Provider == policy.allowNotReadyProvider) {
+				if policy.allowStorageNotReady {
 					continue
 				}
 				if _, declared := desired.Storage.Providers[item.Provider]; !declared {

@@ -16,10 +16,10 @@ import (
 
 	"github.com/moostackhq/moostack/internal/appfile"
 	"github.com/moostackhq/moostack/internal/buildinfo"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
 	"github.com/moostackhq/moostack/internal/deploy"
 	"github.com/moostackhq/moostack/internal/interrupt"
-	"github.com/moostackhq/moostack/internal/oplock"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/tui"
@@ -70,6 +70,15 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		return err
 	}
 	r.Say("Deploying the console of %s to %s", checkout, d.Cluster.Ref)
+	if _, hasPin, perr := lookupControlPlanePin(env, d.Cluster.Ref); perr != nil {
+		return perr
+	} else if !hasPin {
+		if _, declCP, hasDecl := d.Cluster.ControlPlane(); hasDecl && declCP.Target != "" {
+			if _, _, rerr := resolveControlPlaneSSH(ctx, env, d, true); rerr != nil {
+				return rerr
+			}
+		}
+	}
 	connecting := r.Step("Connecting to " + d.Cluster.Ref)
 	defer connecting.Fail()
 	if err := updateFromRemote(ctx, d.Path); err != nil {
@@ -78,21 +87,38 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	if d, err = clusterdir.Open(d.Path); err != nil {
 		return err
 	}
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return err
-	}
-	if !ok {
+	var cp cluster.Node
+	if pinNow, okNow, perr := lookupControlPlanePin(env, d.Cluster.Ref); perr != nil {
+		return perr
+	} else if !okNow {
 		return fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-	if cp.Architecture != "amd64" && cp.Architecture != "arm64" {
-		return fmt.Errorf("control plane %s has unsupported architecture %q", cp.Name, cp.Architecture)
+	} else if cpNow, perr := cluster.NodeFromControlPlanePin(pinNow); perr != nil {
+		return perr
+	} else {
+		cp = cpNow
 	}
 	cpClient, err := dialNode(ctx, env, cp)
 	if err != nil {
 		return err
 	}
 	defer cpClient.Close()
+	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
+	if err != nil {
+		return err
+	}
+	if liveNodes, nerr := orch.Nodes(ctx); nerr == nil {
+		for _, ln := range liveNodes {
+			if ln.Name == cp.Name || ln.ControlPlane {
+				if ln.Architecture != "" {
+					cp.Architecture = ln.Architecture
+				}
+				break
+			}
+		}
+	}
+	if cp.Architecture != "amd64" && cp.Architecture != "arm64" {
+		return fmt.Errorf("control plane %s has unsupported architecture %q", cp.Name, cp.Architecture)
+	}
 	connecting.Done()
 
 	build, err := os.MkdirTemp("", buildDirPrefix+strconv.Itoa(os.Getpid())+"-")
@@ -178,21 +204,14 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 		pushing.Fail()
 		return err
 	}
-	lease, err := oplock.Acquire(ctx, cpClient)
-	if err != nil {
-		return failPushing(err)
-	}
-	defer lease.Release()
-	ctx = lease.Context()
-
 	if err := updateFromRemote(ctx, d.Path); err != nil {
 		return failPushing(err)
 	}
 	if d, err = clusterdir.Open(d.Path); err != nil {
 		return failPushing(err)
 	}
-	if err := sameControlPlane(d, cp); err != nil {
-		return failPushing(err)
+	if !sameDeclaredControlPlane(d.Cluster, cp) {
+		return failPushing(fmt.Errorf("the cluster's control plane changed in the remote meanwhile; run again"))
 	}
 	adminTLS, err := readRegistryAdminTLS(ctx, cpClient)
 	if err != nil {
@@ -206,10 +225,6 @@ func devConsoleDeploy(ctx context.Context, env Env, cmd *cli.Command) error {
 	pushing.Done()
 	image := registry.Image(consoleRepository, digest)
 
-	orch, err := orchestratorThrough(env, d.Cluster, cpClient)
-	if err != nil {
-		return err
-	}
 	if err := runConsole(ctx, r, orch, cpClient, cp, buildinfo.ChannelDev, digest, adminTLS); err != nil {
 		return err
 	}

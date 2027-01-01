@@ -331,6 +331,9 @@ func newFakeRollbackAPI(t *testing.T) (*fakeClusterStore, *api) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
+			writeJSON(w, 201, map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "status": map[string]any{"allowed": true}})
+			return
 		case "/api":
 			writeJSON(w, 200, metav1.APIVersions{Versions: []string{"v1"}})
 			return

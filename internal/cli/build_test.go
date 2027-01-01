@@ -219,6 +219,7 @@ func TestDeployOfImagesOnlyBuildsNothing(t *testing.T) {
 	env := fakeEnvFor(c, home, nil)
 	var out strings.Builder
 	env.Stdout, env.Stderr, env.Docker = &out, &out, filepath.Join(t.TempDir(), "no-docker")
+	beforeNodes := len(c.orch.made("Nodes"))
 	if err := New(env).Run(t.Context(), []string{"mooctl", "deploy", "-y"}); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
@@ -228,7 +229,7 @@ func TestDeployOfImagesOnlyBuildsNothing(t *testing.T) {
 	if strings.Contains(out.String(), "Image:") || strings.Contains(out.String(), "URL:") {
 		t.Errorf("output:\n%s", out.String())
 	}
-	if len(c.orch.made("Nodes")) != 0 {
+	if len(c.orch.made("Nodes")) != beforeNodes {
 		t.Error("asked for the nodes' architectures with nothing to build")
 	}
 }
@@ -676,7 +677,7 @@ cron:
 func TestDeployCronToCronDedupMultiArchAndCronOnlySecrets(t *testing.T) {
 	c, home := deployingProd(t)
 	c.host("root@h2", "10.0.0.3")
-	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.3", arch: "arm64"}
+	c.nodes["node2"] = fakeClusterNode{ip: "10.0.0.4", arch: "arm64"}
 	mustRun(t, c, home, "cluster", "node-add", "root@h2")
 
 	docker, dir := fakeDocker(t)

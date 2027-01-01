@@ -16,6 +16,8 @@ import (
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
+	"github.com/moostackhq/moostack/internal/registry"
+	"github.com/moostackhq/moostack/internal/store"
 )
 
 func appPage(t *testing.T, o orchestrator.Reader, project, environment, app string) (*http.Response, string) {
@@ -589,4 +591,157 @@ func TestAppPageAndProjectsRenderCronOnlyAppWithoutError(t *testing.T) {
 	if pRes.StatusCode != http.StatusOK || strings.Contains(pBody, "alert-error") || !strings.Contains(pBody, "nightly") {
 		t.Errorf("unexpected cron-only projects page (%d):\n%s", pRes.StatusCode, pBody)
 	}
+}
+
+type stalledRemovePlanManager struct {
+	planDelay time.Duration
+	rec       store.AppRecord
+	rt        console.ClusterRuntimeInfo
+}
+
+func (m stalledRemovePlanManager) ClusterRuntime(ctx context.Context) (console.ClusterRuntimeInfo, error) {
+	if ctx.Err() != nil {
+		return console.ClusterRuntimeInfo{}, ctx.Err()
+	}
+	return m.rt, nil
+}
+
+func (m stalledRemovePlanManager) GetAppRecord(ctx context.Context, _ model.AppRef) (store.AppRecord, error) {
+	if ctx.Err() != nil {
+		return store.AppRecord{}, ctx.Err()
+	}
+	return m.rec, nil
+}
+
+func (m stalledRemovePlanManager) PlanApp(context.Context, model.AppSpec, map[string]string, []string) (console.PlanAppResult, error) {
+	return console.PlanAppResult{}, errors.New("unused")
+}
+
+func (m stalledRemovePlanManager) ApplyApp(context.Context, model.AppSpec, int64, int64, map[string]string, []string, string) (store.Operation, error) {
+	return store.Operation{}, errors.New("unused")
+}
+
+func (m stalledRemovePlanManager) PlanRemoveApp(ctx context.Context, _ model.AppRef) (console.RemoveAppPlan, error) {
+	if m.planDelay > 0 {
+		select {
+		case <-time.After(m.planDelay):
+		case <-ctx.Done():
+			return console.RemoveAppPlan{}, ctx.Err()
+		}
+	} else {
+		<-ctx.Done()
+		return console.RemoveAppPlan{}, ctx.Err()
+	}
+	return console.RemoveAppPlan{}, nil
+}
+
+func (m stalledRemovePlanManager) RemoveApp(context.Context, model.AppRef, int64, int64, *model.AppState, []registry.Pushed, bool) (store.Operation, error) {
+	return store.Operation{}, errors.New("unused")
+}
+
+func (m stalledRemovePlanManager) ExportApp(context.Context, model.AppRef) ([]byte, error) {
+	return nil, errors.New("unused")
+}
+
+func (m stalledRemovePlanManager) GetOperation(context.Context, string) (store.Operation, error) {
+	return store.Operation{}, errors.New("unused")
+}
+
+func TestAppPageRemovalPlanningTimeoutDoesNotBreakPage(t *testing.T) {
+	t.Run("stalled removal planning times out at 5s and renders page without Remove form", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			o := stubReader{
+				envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
+				apps: []model.AppState{{
+					Project: "acme", Environment: "prod", Name: "web",
+					Ready: 1, Want: 1, Images: []string{"nginx:1.27"},
+				}},
+			}
+			mgr := stalledRemovePlanManager{
+				rec: store.AppRecord{
+					Ref:      model.AppRef{Project: "acme", Environment: "prod", Name: "web"},
+					Revision: 3, Source: model.AppSourceConsole,
+				},
+				rt: console.ClusterRuntimeInfo{ClusterRevision: 7},
+			}
+			c := console.NewWithAppManager(o, nil, mgr)
+			start := time.Now()
+			res, body := send(t, c, http.MethodGet, "/console/projects/acme/prod/web", newSession(t, c), nil)
+			took := time.Since(start)
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200:\n%s", res.StatusCode, body)
+			}
+			if took != 5*time.Second {
+				t.Fatalf("took %v, want 5s removePlanTimeout", took)
+			}
+			if !strings.Contains(body, "nginx:1.27") || !strings.Contains(body, "r3 (console)") {
+				t.Fatalf("app page missing app details after removal-plan timeout:\n%s", body)
+			}
+			if strings.Contains(body, "/remove\"") {
+				t.Fatalf("Remove form rendered despite PlanRemoveApp timeout:\n%s", body)
+			}
+		})
+	})
+
+	t.Run("slow removal planning under 5s still renders Remove form", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			o := stubReader{
+				envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
+				apps: []model.AppState{{
+					Project: "acme", Environment: "prod", Name: "web",
+					Ready: 1, Want: 1, Images: []string{"nginx:1.27"},
+				}},
+			}
+			mgr := stalledRemovePlanManager{
+				planDelay: 2 * time.Second,
+				rec: store.AppRecord{
+					Ref:      model.AppRef{Project: "acme", Environment: "prod", Name: "web"},
+					Revision: 3, Source: model.AppSourceConsole,
+				},
+				rt: console.ClusterRuntimeInfo{ClusterRevision: 7},
+			}
+			c := console.NewWithAppManager(o, nil, mgr)
+			start := time.Now()
+			res, body := send(t, c, http.MethodGet, "/console/projects/acme/prod/web", newSession(t, c), nil)
+			took := time.Since(start)
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200:\n%s", res.StatusCode, body)
+			}
+			if took != 2*time.Second {
+				t.Fatalf("took %v, want 2s", took)
+			}
+			if !strings.Contains(body, "/remove\"") {
+				t.Fatalf("Remove form missing when PlanRemoveApp finished within 5s:\n%s", body)
+			}
+		})
+	})
+
+	t.Run("client disconnect during removal planning cancels immediately without warning", func(t *testing.T) {
+		written := recordOutput(t)
+		synctest.Test(t, func(t *testing.T) {
+			o := stubReader{
+				envs: []model.EnvironmentRef{{Project: "acme", Name: "prod"}},
+				apps: []model.AppState{{
+					Project: "acme", Environment: "prod", Name: "web",
+					Ready: 1, Want: 1, Images: []string{"nginx:1.27"},
+				}},
+			}
+			c := console.NewWithAppManager(o, nil, stalledRemovePlanManager{})
+			ctx, cancel := context.WithCancel(t.Context())
+			req := httptest.NewRequest(http.MethodGet, "/console/projects/acme/prod/web", nil).WithContext(ctx)
+			req.AddCookie(newSession(t, c))
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.ServeHTTP(rec, req)
+			}()
+			time.Sleep(time.Second)
+			cancel()
+			<-done
+		})
+		if strings.Contains(written(), "planning app removal") {
+			t.Fatalf("client disconnect logged removal-plan warning:\n%s", written())
+		}
+	})
 }

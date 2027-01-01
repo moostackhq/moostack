@@ -455,7 +455,8 @@ func nodeFiles(n model.Node, c Cluster, controlPlane netip.Addr, token string) [
 	)
 	if n.ControlPlane {
 		files = append(files,
-			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress)},
+			file{autoDeployFile(manifestSystem), systemObjects(n.PrivateAddress, n.PublicAddress)},
+			file{autoDeployFile(manifestPermissions), permissionObjects(registeredStorageDrivers)},
 			file{autoDeployFile(manifestTraefikConfig), traefikConfig()},
 			file{autoDeployFile(manifestCertManager), certManager(c.CertManagerVersion)},
 		)
@@ -681,17 +682,19 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 	reconciled := false
 	if !n.ControlPlane {
 		reconciled = true
-		if err := a.reconcileAppNetworkPolicies(ctx, n, ""); err != nil {
+		pendingWithNew := b.effectivePendingNodes(ctx, n, "")
+		if err := a.reconcileAppNetworkPoliciesWithPending(ctx, pendingWithNew, ""); err != nil {
 			if ctx.Err() == nil {
 				err = leftError{err}
 			}
 			undo, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 			defer cancel()
-			if uerr := a.reconcileAppNetworkPolicies(undo, model.Node{}, n.Name); uerr != nil {
+			if uerr := a.reconcileAppNetworkPoliciesWithPending(undo, b.effectivePendingNodes(undo, model.Node{}, n.Name), n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 			return err
 		}
+		b.setPendingNodes(pendingWithNew, "")
 	}
 
 	a, err = b.install(ctx, host, n, a, script, nodeFiles(n, c, at, token), tell)
@@ -733,11 +736,15 @@ func (b *Backend) addNode(ctx context.Context, host orchestrator.Host, n model.N
 			}
 		}
 		if reconciled {
-			if uerr := a.reconcileAppNetworkPolicies(undo, model.Node{}, n.Name); uerr != nil {
+			b.prunePendingNode(n.Name)
+			if uerr := a.reconcileAppNetworkPoliciesWithPending(undo, b.effectivePendingNodes(undo, model.Node{}, n.Name), n.Name); uerr != nil {
 				err = errors.Join(err, leftError{uerr})
 			}
 		}
 		return err
+	}
+	if !n.ControlPlane {
+		b.prunePendingNode(n.Name)
 	}
 	if n.ControlPlane {
 		b.mu.Lock()
@@ -827,7 +834,7 @@ func (a *api) waitReady(ctx context.Context, n model.Node, tell func(orchestrato
 		switch {
 		case !nodeReady(node):
 			state("in the cluster, not Ready")
-		case internalIP(node) != n.PrivateAddress.String() || public(n.PublicAddress) && externalIP(node) != n.PublicAddress.String():
+		case internalIP(node) != n.PrivateAddress.String() || !externalIPMatchesExpected(node, n.PublicAddress):
 			state("Ready, not at its addresses yet")
 		default:
 			state("Ready")
@@ -880,6 +887,18 @@ func externalIP(n *corev1.Node) string {
 		}
 	}
 	return ""
+}
+
+func externalIPMatchesExpected(node *corev1.Node, want netip.Addr) bool {
+	got := strings.TrimSpace(externalIP(node))
+	if public(want) {
+		return got == want.String()
+	}
+	if got == "" {
+		return true
+	}
+	a, err := netip.ParseAddr(got)
+	return err != nil || !public(a)
 }
 
 func internalIP(n *corev1.Node) string {
@@ -936,7 +955,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 	if _, err := b.reconcileCertificates(ctx, a, acme, model.Node{}, name); err != nil {
 		return err
 	}
-	if err := a.reconcileAppNetworkPolicies(ctx, model.Node{}, name); err != nil {
+	if err := a.reconcileAppNetworkPoliciesWithPending(ctx, b.effectivePendingNodes(ctx, model.Node{}, name), name); err != nil {
 		return err
 	}
 	if there {
@@ -945,6 +964,7 @@ func (b *Backend) removeNode(ctx context.Context, name string, host orchestrator
 			return fmt.Errorf("deleting node %s: %w", name, err)
 		}
 	}
+	b.prunePendingNode(name)
 	return nil
 }
 
@@ -963,6 +983,9 @@ func (a *api) volumes(ctx context.Context, name string) ([]string, error) {
 	}
 	var held []string
 	for _, pv := range list.Items {
+		if pv.Spec.ClaimRef != nil && pv.Spec.ClaimRef.Namespace == buildsNamespace && pv.Spec.ClaimRef.Name == buildkitCachePVCName {
+			continue
+		}
 		if pv.Spec.NodeAffinity == nil || pv.Spec.NodeAffinity.Required == nil {
 			continue
 		}
@@ -994,6 +1017,7 @@ func (a *api) deleteNode(ctx context.Context, name string) error {
 	if err := nodes.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &node.UID}}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
+	a.cleanupBuildCacheForNode(ctx, name)
 	err = poll(ctx, goneTimeout, time.Second, func(ctx context.Context) (bool, error) {
 		now, err := nodes.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {

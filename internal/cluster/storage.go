@@ -121,7 +121,7 @@ func checkResolvedStorageVersions(storage clusterdir.Storage, storageVersions ma
 			continue
 		}
 		if storageVersions[prov] == "" {
-			return fmt.Errorf("storage provider %s requires a version, but none is set in cluster.yaml, cluster.state.yaml, or defaults.yaml; set storage.providers.%s.version in cluster.yaml", prov, prov)
+			return fmt.Errorf("storage provider %s requires a version, but none is set in cluster.yaml, server state, or defaults.yaml; set storage.providers.%s.version in cluster.yaml", prov, prov)
 		}
 	}
 	return nil
@@ -208,7 +208,7 @@ func buildDesiredStorageConfig(
 		}
 
 		if sp.Versioned && storageVersions[provName] == "" {
-			return model.StorageConfig{}, fmt.Errorf("storage provider %s requires a version, but none is set in cluster.yaml, cluster.state.yaml, or defaults.yaml; set storage.providers.%s.version in cluster.yaml", provName, provName)
+			return model.StorageConfig{}, fmt.Errorf("storage provider %s requires a version, but none is set in cluster.yaml, server state, or defaults.yaml; set storage.providers.%s.version in cluster.yaml", provName, provName)
 		}
 		cfg.Providers = append(cfg.Providers, model.StorageProvider{
 			Name:        provName,

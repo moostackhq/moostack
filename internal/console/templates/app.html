@@ -5,13 +5,65 @@
 {{template "shell-top" .}}
 <main class="mx-auto max-w-5xl p-4 sm:p-6">
 {{template "breadcrumbs" .Breadcrumbs}}
+{{- if .CanManage}}
+<div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+<h1 class="text-2xl font-bold">{{.App.Name}}</h1>
+<div class="flex flex-wrap gap-2">
+{{- if and .CanGitBuild .Git}}
+<form method="post" action="{{.RebuildHref}}" class="inline-flex gap-1 items-center">
+<input type="hidden" name="cluster_revision" value="{{.ClusterRevision}}">
+<input type="hidden" name="app_revision" value="{{.AppRevision}}">
+<input name="git_ref" value="{{.Git.Ref}}" placeholder="branch/tag/sha" class="input input-bordered input-sm w-32 font-mono">
+<button type="submit" class="btn btn-sm btn-secondary">Rebuild from Git</button>
+</form>
+{{- end}}
+{{- if gt .AppRevision 0}}
+<a href="{{.EditHref}}" class="btn btn-sm btn-primary">Edit</a>
+<a href="{{.SecretsHref}}" class="btn btn-sm btn-neutral">Secrets</a>
+<a href="{{.ExportHref}}" class="btn btn-sm btn-ghost">Export app.yaml</a>
+{{- end}}
+{{- if .CanRemove}}
+<details class="dropdown dropdown-end">
+<summary class="btn btn-sm btn-ghost text-error">Remove</summary>
+<div class="dropdown-content z-10 card card-compact bg-base-200 border border-base-300 shadow p-3 w-64 mt-1">
+<p class="text-sm mb-2">Remove <strong>{{.App.Name}}</strong> and all its workloads and volumes?</p>
+<form method="post" action="{{.RemoveHref}}">
+<input type="hidden" name="cluster_revision" value="{{.ClusterRevision}}">
+<input type="hidden" name="app_revision" value="{{.AppRevision}}">
+{{- if .RemovePlannedApp}}
+<input type="hidden" name="planned_app" value="{{.RemovePlannedApp}}">
+{{- end}}
+{{- if .RemovePlannedPushed}}
+<input type="hidden" name="planned_pushed" value="{{.RemovePlannedPushed}}">
+{{- end}}
+<button type="submit" class="btn btn-error btn-sm w-full">Confirm remove</button>
+</form>
+</div>
+</details>
+{{- end}}
+</div>
+</div>
+{{- else}}
 <h1 class="text-2xl font-bold mb-4">{{.App.Name}}</h1>
+{{- end}}
 <div tabindex="0" class="overflow-x-auto mb-6">
 <table class="table">
 <tbody>
 <tr><th scope="row" class="w-32">Ready</th><td>{{template "ready" .App}}</td></tr>
 <tr><th scope="row">Hosts</th><td>{{template "hosts" .App.Hosts}}</td></tr>
 <tr><th scope="row">Images</th><td>{{template "images" .App.Images}}</td></tr>
+{{- if gt .AppRevision 0}}
+<tr><th scope="row">Revision</th><td>r{{.AppRevision}} ({{.Source}})</td></tr>
+{{- end}}
+{{- if .SecretKeys}}
+<tr><th scope="row">Secrets</th><td>{{- range $i, $k := .SecretKeys}}{{if $i}}, {{end}}<span class="font-mono text-sm">{{$k}}</span> <span class="text-base-content/60">••••••••</span>{{- end}}</td></tr>
+{{- end}}
+{{- if .Git}}
+<tr><th scope="row">Git source</th><td><span class="font-mono text-sm">{{.Git.URL}}</span>{{if .Git.Ref}} @ <code>{{.Git.Ref}}</code>{{end}} ({{.Git.Mode}}{{if .Git.Subpath}}, subpath <code>{{.Git.Subpath}}</code>{{end}})</td></tr>
+{{- end}}
+{{- if .PullCredentials}}
+<tr><th scope="row">Pull credentials</th><td>{{- range $i, $p := .PullCredentials}}{{if $i}}, {{end}}<span class="font-mono text-sm">{{$p.Server}}</span> ({{$p.Username}}){{- end}}</td></tr>
+{{- end}}
 </tbody>
 </table>
 </div>

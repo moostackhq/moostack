@@ -70,15 +70,15 @@ func logs(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return err
 	}
-	cp, ok, err := d.ControlPlane()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	defer stop()
+	cp, ok, err := resolveControlPlaneSSH(ctx, env, d, true)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return fmt.Errorf("cluster %s has no nodes", d.Cluster.Ref)
 	}
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
-	defer stop()
 	c, err := dialNode(ctx, env, cp)
 	if err != nil {
 		if ctx.Err() != nil {

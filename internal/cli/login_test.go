@@ -13,7 +13,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/auth"
-	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
@@ -183,8 +183,14 @@ func TestTransportFlagValidationAndSSHOriginDomainDrift(t *testing.T) {
 		return New(env).Run(t.Context(), append([]string{"mooctl"}, args...))
 	}
 
-	if err := run("--server", "https://console.example.com", "deploy"); err == nil || !strings.Contains(err.Error(), "--server is not supported") {
-		t.Errorf("--server deploy err = %v, want unsupported error", err)
+	if err := run("--server", "https://console.example.com", "cluster", "node-add", "root@h2"); err == nil || !strings.Contains(err.Error(), "--server is not supported") {
+		t.Errorf("--server cluster node-add err = %v, want unsupported error", err)
+	}
+	if err := run("--server", "https://console.example.com", "cluster", "apply"); err == nil || !strings.Contains(err.Error(), "no API token") {
+		t.Errorf("--server cluster apply without token err = %v, want missing token error", err)
+	}
+	if err := run("--server", "https://console.example.com", "deploy"); err == nil || !strings.Contains(err.Error(), "no API token") {
+		t.Errorf("--server deploy without token err = %v, want missing token error", err)
 	}
 	if err := run("--server", "https://console.example.com", "-c", "prod", "cluster", "status"); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
 		t.Errorf("--server + -c err = %v, want conflict error", err)
@@ -214,14 +220,14 @@ func TestTransportFlagValidationAndSSHOriginDomainDrift(t *testing.T) {
 		t.Errorf("corrupt servers.json err = %v, want parse error", err)
 	}
 
-	origin, addrs := serverSSHOrigin(clusterdir.Node{
+	origin, addrs := serverSSHOrigin(cluster.Node{
 		PrivateAddress: netip.MustParseAddr("10.0.0.10"),
 		PublicAddress:  netip.MustParseAddr("203.0.113.5"),
 	})
 	if origin != "https://10.0.0.10" || len(addrs) != 2 {
 		t.Errorf("serverSSHOrigin = (%q, %v), want (https://10.0.0.10, 2 addrs)", origin, addrs)
 	}
-	origin6, _ := serverSSHOrigin(clusterdir.Node{
+	origin6, _ := serverSSHOrigin(cluster.Node{
 		PrivateAddress: netip.MustParseAddr("2001:db8::1"),
 	})
 	if origin6 != "https://[2001:db8::1]" {

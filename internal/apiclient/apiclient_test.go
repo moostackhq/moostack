@@ -59,6 +59,82 @@ func (s *stubCluster) ContainerLogs(context.Context, string, orchestrator.LogOpt
 	return nil
 }
 func (s *stubCluster) Nodes(context.Context) ([]model.NodeState, error) { return s.nodes, nil }
+func (s *stubCluster) CreateJoinToken(context.Context, time.Duration) (model.JoinToken, error) {
+	return model.JoinToken{}, nil
+}
+func (s *stubCluster) DeleteJoinToken(context.Context, string) error { return nil }
+func (s *stubCluster) ReconcileNodeIsolation(context.Context, []model.Node, string) error {
+	return nil
+}
+func (s *stubCluster) ReconcileNodeCertificates(context.Context, model.ACMEConfig, model.Node, string) error {
+	return nil
+}
+func (s *stubCluster) DrainNode(context.Context, string, orchestrator.RemoveOptions, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) UncordonNode(context.Context, string) error { return nil }
+func (s *stubCluster) DeleteNode(context.Context, string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) WaitNodeReady(context.Context, model.Node, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) NodeVolumes(context.Context, string) ([]string, error) { return nil, nil }
+func (s *stubCluster) RenderWorkerJoinScript(model.WorkerJoinScriptConfig) (string, error) {
+	return "", nil
+}
+func (s *stubCluster) RenderWorkerJoinPayload(model.Node, model.JoinBundle) (model.WorkerJoinPayload, error) {
+	return model.WorkerJoinPayload{}, nil
+}
+func (s *stubCluster) NodeUninstallCommand() string { return "sudo agent-uninstall.sh" }
+func (s *stubCluster) ServerImage(context.Context) (string, error) {
+	return "ghcr.io/moostackhq/server:v0.1.0", nil
+}
+func (s *stubCluster) RunBuildJob(context.Context, model.BuildJobSpec, func(string)) (model.BuildJobResult, error) {
+	return model.BuildJobResult{}, nil
+}
+func (s *stubCluster) ServerTLSCA(context.Context) (string, error) {
+	return "", nil
+}
+func (s *stubCluster) IsReservedScope(name string) bool {
+	return name == "default" || name == "moostack-system"
+}
+func (s *stubCluster) Check(model.App) error                            { return nil }
+func (s *stubCluster) CheckOnCluster(context.Context, model.App) error  { return nil }
+func (s *stubCluster) AppSecrets(context.Context, model.AppRef) (map[string]string, error) {
+	return nil, nil
+}
+func (s *stubCluster) PutAppSecrets(context.Context, model.AppRef, map[string]string) error {
+	return nil
+}
+func (s *stubCluster) Deploy(context.Context, model.App, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) Certificate(context.Context, model.AppRef, []string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) Remove(context.Context, model.AppRef, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) ReconcileACME(_ context.Context, acme model.ACMEConfig, _ []model.Node, _ func(orchestrator.Progress)) error {
+	s.state.ACME = acme
+	return nil
+}
+func (s *stubCluster) ReconcileFeatures(_ context.Context, want model.ClusterFeatures, _ func(orchestrator.Progress)) error {
+	s.state.Features = want
+	return nil
+}
+func (s *stubCluster) ReconcileStorage(context.Context, model.StorageConfig, func(orchestrator.Progress)) error {
+	return nil
+}
+func (s *stubCluster) StorageCredentials(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
+func (s *stubCluster) ServeConsoleAt(context.Context, string) error { return nil }
+func (s *stubCluster) ServeDefaultHostsUnder(_ context.Context, domain string) error {
+	s.state.Domain = domain
+	return nil
+}
 func (s *stubCluster) Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error {
 	if s.logsFn != nil {
 		return s.logsFn(ctx, app, o, w)

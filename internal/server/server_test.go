@@ -38,8 +38,42 @@ type fakeCluster struct {
 }
 
 func (f *fakeCluster) Capabilities() orchestrator.Capabilities { return f.caps }
+func (f *fakeCluster) IsReservedScope(name string) bool {
+	return name == "default" || name == "moostack-system"
+}
 func (f *fakeCluster) ClusterState(context.Context) (model.ClusterState, error) {
 	return f.state, nil
+}
+func (f *fakeCluster) ReconcileACME(context.Context, model.ACMEConfig, []model.Node, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) ReconcileFeatures(context.Context, model.ClusterFeatures, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) ReconcileStorage(context.Context, model.StorageConfig, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) StorageCredentials(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
+func (f *fakeCluster) ServeConsoleAt(context.Context, string) error         { return nil }
+func (f *fakeCluster) ServeDefaultHostsUnder(context.Context, string) error { return nil }
+func (f *fakeCluster) Check(model.App) error                                { return nil }
+func (f *fakeCluster) CheckOnCluster(context.Context, model.App) error { return nil }
+func (f *fakeCluster) AppSecrets(context.Context, model.AppRef) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+func (f *fakeCluster) PutAppSecrets(context.Context, model.AppRef, map[string]string) error {
+	return nil
+}
+func (f *fakeCluster) Deploy(context.Context, model.App, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) Certificate(context.Context, model.AppRef, []string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) Remove(context.Context, model.AppRef, func(orchestrator.Progress)) error {
+	return nil
 }
 func (f *fakeCluster) Environments(context.Context) ([]model.EnvironmentRef, error) {
 	return f.envs, nil
@@ -64,6 +98,43 @@ func (f *fakeCluster) ContainerLogs(_ context.Context, _ string, _ orchestrator.
 }
 func (f *fakeCluster) Nodes(context.Context) ([]model.NodeState, error) {
 	return f.nodes, nil
+}
+func (f *fakeCluster) CreateJoinToken(context.Context, time.Duration) (model.JoinToken, error) {
+	return model.JoinToken{}, nil
+}
+func (f *fakeCluster) DeleteJoinToken(context.Context, string) error { return nil }
+func (f *fakeCluster) ReconcileNodeIsolation(context.Context, []model.Node, string) error {
+	return nil
+}
+func (f *fakeCluster) ReconcileNodeCertificates(context.Context, model.ACMEConfig, model.Node, string) error {
+	return nil
+}
+func (f *fakeCluster) DrainNode(context.Context, string, orchestrator.RemoveOptions, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) UncordonNode(context.Context, string) error { return nil }
+func (f *fakeCluster) DeleteNode(context.Context, string, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) WaitNodeReady(context.Context, model.Node, func(orchestrator.Progress)) error {
+	return nil
+}
+func (f *fakeCluster) NodeVolumes(context.Context, string) ([]string, error) { return nil, nil }
+func (f *fakeCluster) RenderWorkerJoinScript(model.WorkerJoinScriptConfig) (string, error) {
+	return "", nil
+}
+func (f *fakeCluster) RenderWorkerJoinPayload(model.Node, model.JoinBundle) (model.WorkerJoinPayload, error) {
+	return model.WorkerJoinPayload{}, nil
+}
+func (f *fakeCluster) NodeUninstallCommand() string { return "sudo agent-uninstall.sh" }
+func (f *fakeCluster) ServerImage(context.Context) (string, error) {
+	return "ghcr.io/moostackhq/server:v0.1.0", nil
+}
+func (f *fakeCluster) RunBuildJob(context.Context, model.BuildJobSpec, func(string)) (model.BuildJobResult, error) {
+	return model.BuildJobResult{}, nil
+}
+func (f *fakeCluster) ServerTLSCA(context.Context) (string, error) {
+	return "", nil
 }
 func (f *fakeCluster) Logs(ctx context.Context, app model.AppRef, o orchestrator.LogOptions, w io.Writer) error {
 	if f.logsFn != nil {
@@ -838,6 +909,9 @@ func FuzzAPIUnauthenticatedRejected(f *testing.F) {
 	f.Add("/api/v1/cluster/status")
 	f.Add("/api/v1/auth/tokens")
 	f.Add("/api/v1/apps/acme/prod/web/logs")
+	f.Add("/api/v1/operations")
+	f.Add("/api/v1/operations/op_1")
+	f.Add("/api/v1/operations/op_1/events")
 	f.Fuzz(func(t *testing.T, path string) {
 		if !strings.HasPrefix(path, "/api/v1/") || path == "/api/v1/healthz" || path == "/api/v1/auth/login" || strings.ContainsAny(path, "\r\n ") {
 			return

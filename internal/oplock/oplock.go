@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"sync"
 	"time"
 
@@ -25,15 +24,9 @@ while timeout 45 sh -c 'IFS= read -r _' 9>&-; do :; done`
 
 const AppliedCommitFile = "/var/lib/moostack/applied-commit"
 
-const AppliedCommitScript = `if [ -e ` + AppliedCommitFile + ` ] || [ -L ` + AppliedCommitFile + ` ]; then c=$(cat ` + AppliedCommitFile + `) || exit 1; case "$c" in *[![:space:]]*) printf '%s\n' "$c" ;; *) echo empty ;; esac; fi`
+const ServerManagedSentinel = "managed-by-moostack-server"
 
 const finishTimeout = 2 * time.Minute
-
-var commitID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
-
-func ValidCommit(s string) bool {
-	return commitID.MatchString(s)
-}
 
 type Held interface {
 	Done() <-chan struct{}
@@ -42,16 +35,6 @@ type Held interface {
 
 type Locker interface {
 	Lock(ctx context.Context) (Held, error)
-}
-
-type CommitReader interface {
-	AppliedCommit(ctx context.Context) (string, error)
-}
-
-type Host interface {
-	Locker
-	CommitReader
-	RecordCommit(ctx context.Context, commit string) error
 }
 
 type Lease struct {
@@ -134,8 +117,7 @@ func Acquire(ctx context.Context, locker Locker) (*Lease, error) {
 }
 
 type Options struct {
-	Host          Host
-	CheckApplied  bool
+	Locker        Locker
 	CheckIdentity bool
 }
 
@@ -174,26 +156,6 @@ func Sync(ctx context.Context, dir string) error {
 	return updateRepo(ctx, repo, dir)
 }
 
-func CheckAppliedCommit(ctx context.Context, dir string, reader CommitReader) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-	if reader == nil {
-		return nil
-	}
-	repo, err := gitrepo.Open(ctx, dir)
-	if err != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return err
-	}
-	return checkAppliedRepo(ctx, repo, dir, reader)
-}
-
 func Begin(ctx context.Context, dir string, opts Options) (*Operation, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -223,11 +185,7 @@ func Begin(ctx context.Context, dir string, opts Options) (*Operation, error) {
 		}
 		return nil, err
 	}
-	var locker Locker
-	if opts.Host != nil {
-		locker = opts.Host
-	}
-	lease, err := Acquire(ctx, locker)
+	lease, err := Acquire(ctx, opts.Locker)
 	if err != nil {
 		return nil, err
 	}
@@ -238,12 +196,6 @@ func Begin(ctx context.Context, dir string, opts Options) (*Operation, error) {
 	}
 	if remote {
 		if err := updateRepo(opCtx, repo, dir); err != nil {
-			lease.Release()
-			return nil, err
-		}
-	}
-	if opts.Host != nil && opts.CheckApplied {
-		if err := checkAppliedRepo(opCtx, repo, dir, opts.Host); err != nil {
 			lease.Release()
 			return nil, err
 		}
@@ -273,47 +225,36 @@ func (o *Operation) Release() {
 	o.lease.Release()
 }
 
-func (o *Operation) Commit(ctx context.Context, message string, recordOn Host) (CommitResult, error) {
+func (o *Operation) Commit(ctx context.Context, message string) (CommitResult, error) {
 	if o == nil || o.repo.Dir == "" {
 		return CommitResult{}, errors.New("operation is not active")
 	}
 	return o.CommitWith(ctx, func(ctx context.Context) (string, error) {
 		return o.repo.Commit(ctx, message)
-	}, recordOn)
+	})
 }
 
-func (o *Operation) CommitFiles(ctx context.Context, message string, recordOn Host, paths ...string) (CommitResult, error) {
+func (o *Operation) CommitFiles(ctx context.Context, message string, paths ...string) (CommitResult, error) {
 	if o == nil || o.repo.Dir == "" {
 		return CommitResult{}, errors.New("operation is not active")
 	}
 	return o.CommitWith(ctx, func(ctx context.Context) (string, error) {
 		return o.repo.CommitFiles(ctx, message, paths...)
-	}, recordOn)
+	})
 }
 
-func (o *Operation) CommitWith(ctx context.Context, commitFn func(context.Context) (string, error), recordOn Host) (CommitResult, error) {
+func (o *Operation) CommitWith(ctx context.Context, commitFn func(context.Context) (string, error)) (CommitResult, error) {
 	if o == nil || o.repo.Dir == "" {
 		return CommitResult{}, errors.New("operation is not active")
 	}
 	if commitFn == nil {
 		return CommitResult{}, errors.New("commit function is required")
 	}
-	lockLost := orchestrator.IsLockLost(o.Context(), nil) || (ctx != nil && orchestrator.IsLockLost(ctx, nil))
 	finishCtx, cancel := finishing(ctx)
 	defer cancel()
 	commit, err := commitFn(finishCtx)
 	if err != nil {
 		return CommitResult{}, fmt.Errorf("the cluster changed, but committing it failed: %w; commit %s yourself", err, o.repo.Dir)
-	}
-	var recordErr error
-	if recordOn != nil {
-		if !ValidCommit(commit) {
-			recordErr = fmt.Errorf("the cluster changed, but committing it produced no valid commit ID (%q)", commit)
-		} else if lockLost || orchestrator.IsLockLost(o.Context(), nil) {
-			recordErr = fmt.Errorf("the cluster changed, but recording commit %.12s on the control plane was skipped: %w", commit, orchestrator.ErrLockLost)
-		} else if err := recordOn.RecordCommit(finishCtx, commit); err != nil {
-			recordErr = fmt.Errorf("the cluster changed, but recording commit %.12s on the control plane failed: %w", commit, err)
-		}
 	}
 	var pushErr error
 	if o.remote {
@@ -321,7 +262,7 @@ func (o *Operation) CommitWith(ctx context.Context, commitFn func(context.Contex
 			pushErr = err
 		}
 	}
-	return CommitResult{CommitID: commit, PushErr: pushErr}, recordErr
+	return CommitResult{CommitID: commit, PushErr: pushErr}, nil
 }
 
 func finishing(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -340,33 +281,6 @@ func updateRepo(ctx context.Context, repo gitrepo.Repo, dir string) error {
 			return fmt.Errorf("%w; merge the remote's commits into %s with git pull --no-rebase, then run again", err, dir)
 		}
 		return err
-	}
-	return nil
-}
-
-func checkAppliedRepo(ctx context.Context, repo gitrepo.Repo, dir string, reader CommitReader) error {
-	applied, err := reader.AppliedCommit(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return err
-	}
-	if applied == "" {
-		return nil
-	}
-	if !ValidCommit(applied) {
-		return fmt.Errorf("the control plane's %s doesn't hold a commit: %q", AppliedCommitFile, applied)
-	}
-	ok, err := repo.IsAncestor(ctx, applied)
-	if err != nil {
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("the cluster last applied commit %.12s, which %s doesn't have: another machine changed the cluster; push from there, then run again", applied, dir)
 	}
 	return nil
 }

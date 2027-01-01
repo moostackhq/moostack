@@ -36,14 +36,15 @@ func (r AppRef) Compare(other AppRef) int {
 }
 
 type App struct {
-	Project     string
-	Environment string
-	Name        string
-	Containers  []Container
-	Cron        []Cron
-	Routes      []Route
-	Domain      string
-	VolumeSpecs []VolumeSpec
+	Project             string
+	Environment         string
+	Name                string
+	Containers          []Container
+	Cron                []Cron
+	Routes              []Route
+	Domain              string
+	VolumeSpecs         []VolumeSpec
+	RegistryCredentials []RegistryAuth
 }
 
 type VolumeSpec struct {
@@ -224,6 +225,7 @@ type AppState struct {
 	VolumeSpecs []VolumeSpec
 	Images      []string
 	Hosts       []string
+	DeployID    string `json:"deploy_id,omitempty"`
 }
 
 func (s AppState) Ref() AppRef { return AppRef{s.Project, s.Environment, s.Name} }
@@ -302,6 +304,24 @@ func (r *RegistryTLS) Validate() error {
 	return nil
 }
 
+func (r *RegistryTLS) ValidateRole(role string) error {
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	cert, err := tls.X509KeyPair(r.ClientCert, r.ClientKey)
+	if err != nil {
+		return errors.New("registry client certificate and key don't match")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return errors.New("registry client certificate isn't valid X.509")
+	}
+	if leaf.Subject.CommonName != role {
+		return fmt.Errorf("registry client certificate has role %q, want %q", leaf.Subject.CommonName, role)
+	}
+	return nil
+}
+
 func (r *RegistryTLS) Clone() *RegistryTLS {
 	if r == nil {
 		return nil
@@ -352,6 +372,148 @@ type Node struct {
 	RegistryTLS    *RegistryTLS `json:"-" yaml:"-"`
 }
 
+type JoinToken struct {
+	ID        string
+	Token     string `json:"-" yaml:"-"`
+	ExpiresAt time.Time
+}
+
+func (t JoinToken) String() string {
+	return fmt.Sprintf("{ID:%s Token:%s ExpiresAt:%s}", t.ID, redactedSecret(t.Token), t.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+func (t JoinToken) GoString() string {
+	return fmt.Sprintf("model.JoinToken{ID:%q, Token:%s, ExpiresAt:%s}", t.ID, redactedSecret(t.Token), t.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+func (t JoinToken) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("id", t.ID),
+		slog.Bool("has_token", t.Token != ""),
+		slog.Time("expires_at", t.ExpiresAt),
+	)
+}
+
+type JoinBundle struct {
+	EngineVersion string
+	ControlPlane  netip.Addr
+	Token         string       `json:"-" yaml:"-"`
+	Registry      string
+	RegistryPort  uint16
+	RegistryTLS   *RegistryTLS `json:"-" yaml:"-"`
+}
+
+func (b JoinBundle) String() string {
+	return fmt.Sprintf("{EngineVersion:%s ControlPlane:%s Token:%s Registry:%s:%d RegistryTLS:%v}",
+		b.EngineVersion, b.ControlPlane, redactedSecret(b.Token), b.Registry, b.RegistryPort, b.RegistryTLS)
+}
+
+func (b JoinBundle) GoString() string {
+	return fmt.Sprintf("model.JoinBundle{EngineVersion:%q, ControlPlane:%q, Token:%s, Registry:%q, RegistryPort:%d, RegistryTLS:%#v}",
+		b.EngineVersion, b.ControlPlane, redactedSecret(b.Token), b.Registry, b.RegistryPort, b.RegistryTLS)
+}
+
+func (b JoinBundle) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("engine_version", b.EngineVersion),
+		slog.String("control_plane", b.ControlPlane.String()),
+		slog.Bool("has_token", b.Token != ""),
+		slog.String("registry", b.Registry),
+		slog.Int("registry_port", int(b.RegistryPort)),
+		slog.Any("registry_tls", b.RegistryTLS),
+	)
+}
+
+func redactedSecret(s string) string {
+	if s == "" {
+		return "<none>"
+	}
+	return "<redacted>"
+}
+
+type NodeFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	Mode    uint32 `json:"mode"`
+}
+
+func (f NodeFile) String() string {
+	return fmt.Sprintf("{Path:%s Mode:%#o Content:%s}", f.Path, f.Mode, redactedSecret(f.Content))
+}
+
+func (f NodeFile) GoString() string {
+	return fmt.Sprintf("model.NodeFile{Path:%q, Mode:%#o, Content:%s}", f.Path, f.Mode, redactedSecret(f.Content))
+}
+
+func (f NodeFile) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("path", f.Path),
+		slog.Uint64("mode", uint64(f.Mode)),
+		slog.Int("content_bytes", len(f.Content)),
+	)
+}
+
+type WorkerJoinPayload struct {
+	Files           []NodeFile `json:"files"`
+	InstallScript   string     `json:"install_script"`
+	StartScript     string     `json:"start_script"`
+	UninstallScript string     `json:"uninstall_script"`
+}
+
+func (p WorkerJoinPayload) String() string {
+	return fmt.Sprintf("{Files:%v InstallScript:%s StartScript:%s UninstallScript:%s}",
+		p.Files, redactedSecret(p.InstallScript), redactedSecret(p.StartScript), redactedSecret(p.UninstallScript))
+}
+
+func (p WorkerJoinPayload) GoString() string {
+	return fmt.Sprintf("model.WorkerJoinPayload{Files:%#v, InstallScript:%s, StartScript:%s, UninstallScript:%s}",
+		p.Files, redactedSecret(p.InstallScript), redactedSecret(p.StartScript), redactedSecret(p.UninstallScript))
+}
+
+func (p WorkerJoinPayload) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Int("files", len(p.Files)),
+		slog.Int("install_script_bytes", len(p.InstallScript)),
+		slog.Int("start_script_bytes", len(p.StartScript)),
+		slog.Int("uninstall_script_bytes", len(p.UninstallScript)),
+	)
+}
+
+type WorkerJoinScriptConfig struct {
+	EngineVersion  string
+	ControlPlane   netip.Addr
+	NodeName       string
+	PrivateAddress netip.Addr
+	ServerURL      string
+	ConnectTo      string
+	ServerCACert   string
+	JoinID         string
+	JoinSecret     string `json:"-" yaml:"-"`
+}
+
+func (c WorkerJoinScriptConfig) String() string {
+	return fmt.Sprintf("{EngineVersion:%s ControlPlane:%s NodeName:%s PrivateAddress:%s ServerURL:%s ConnectTo:%s JoinID:%s JoinSecret:%s}",
+		c.EngineVersion, c.ControlPlane, c.NodeName, c.PrivateAddress, c.ServerURL, c.ConnectTo, c.JoinID, redactedSecret(c.JoinSecret))
+}
+
+func (c WorkerJoinScriptConfig) GoString() string {
+	return fmt.Sprintf("model.WorkerJoinScriptConfig{EngineVersion:%q, ControlPlane:%q, NodeName:%q, PrivateAddress:%q, ServerURL:%q, ConnectTo:%q, JoinID:%q, JoinSecret:%s}",
+		c.EngineVersion, c.ControlPlane, c.NodeName, c.PrivateAddress, c.ServerURL, c.ConnectTo, c.JoinID, redactedSecret(c.JoinSecret))
+}
+
+func (c WorkerJoinScriptConfig) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("engine_version", c.EngineVersion),
+		slog.String("control_plane", c.ControlPlane.String()),
+		slog.String("node_name", c.NodeName),
+		slog.String("private_address", c.PrivateAddress.String()),
+		slog.String("server_url", c.ServerURL),
+		slog.String("connect_to", c.ConnectTo),
+		slog.String("join_id", c.JoinID),
+		slog.Bool("has_join_secret", c.JoinSecret != ""),
+	)
+}
+
 type NodeReadiness int
 
 const (
@@ -361,11 +523,11 @@ const (
 )
 
 type NodeState struct {
-	Name, Address, Architecture, Version string
-	MemoryMiB                            int
-	ControlPlane                         bool
-	Readiness                            NodeReadiness
-	Cordoned                             bool
+	Name, Address, PublicAddress, Architecture, Version string
+	MemoryMiB                                           int
+	ControlPlane                                        bool
+	Readiness                                           NodeReadiness
+	Cordoned                                            bool
 }
 
 type ClusterFeatures struct {
@@ -374,8 +536,9 @@ type ClusterFeatures struct {
 }
 
 type ConsoleSpec struct {
-	Version string
-	Image   string
+	Version  string
+	Image    string
+	Registry *ServerRegistryTLS `json:"-" yaml:"-"`
 }
 
 type ComponentState struct {

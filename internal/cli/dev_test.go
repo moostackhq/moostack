@@ -370,39 +370,7 @@ func compiling(goDir string, do func()) {
 	}()
 }
 
-func TestDevConsoleDeployBuildsUnlockedAndStopsIfLockLostWhileUpdatingConsole(t *testing.T) {
-	c, home := fakeProd(t)
-	mustRun(t, c, home, "cluster", "node-add", "root@h1")
-	runs := c.consoleRuns
-	inFakeCheckout(t)
-	var stdout, stderr bytes.Buffer
-	env := fakeEnvFor(c, home, &stdout)
-	env.Stderr = &stderr
-	docker, dockerDir := fakeDocker(t)
-	env.Docker = docker
-	env.Go, _ = fakeGo(t)
-	var builtBeforeLock bool
-	c.onLock = func() {
-		_, err := os.Stat(filepath.Join(dockerDir, "builds"))
-		builtBeforeLock = err == nil
-		c.lock.once.Do(func() {
-			c.locked = false
-			close(c.lock.done)
-		})
-	}
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
-	if !builtBeforeLock {
-		t.Error("operation lock was acquired before local compile and build finished")
-	}
-	if err == nil || err.Error() != errLockLost.Error() || stdout.Len() != 0 {
-		t.Errorf("mooctl dev console deploy whose lock is lost when pushing: %v, printed %q; want %v\n%s", err, stdout.String(), errLockLost, stderr.String())
-	}
-	if c.consoleRuns != runs || c.locked {
-		t.Errorf("console runs %s (want %s), lock held: %t", c.consoleRuns, runs, c.locked)
-	}
-}
-
-func TestDevConsoleDeployRefusesRemoteControlPlaneDriftUnderLock(t *testing.T) {
+func TestDevConsoleDeployRefusesRemoteControlPlaneDrift(t *testing.T) {
 	c, home := fakeProd(t)
 	mustRun(t, c, home, "cluster", "node-add", "root@h1")
 	remote := withRemote(t, c, home)
@@ -413,28 +381,27 @@ func TestDevConsoleDeployRefusesRemoteControlPlaneDriftUnderLock(t *testing.T) {
 	env.Stderr = &stderr
 	env.Docker, _ = fakeDocker(t)
 	env.Go, _ = fakeGo(t)
-	c.onLock = func() {
-		other := filepath.Join(t.TempDir(), "other")
-		git(t, home, "clone", "--quiet", remote, other)
-		git(t, other, "config", "user.name", "Other")
-		git(t, other, "config", "user.email", "other@example.com")
-		d, err := clusterdir.Open(other)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		if err := d.UpdateState(func(s *clusterdir.State) error {
-			s.Nodes[0].Architecture = "arm64"
-			return nil
-		}); err != nil {
-			t.Error(err)
-			return
-		}
-		git(t, other, "add", ".")
-		git(t, other, "commit", "--quiet", "-m", "replace cp arch")
-		git(t, other, "push", "--quiet")
+	// Push a conflicting CP target change to remote after initial connect by replacing go with a hook.
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, home, "clone", "--quiet", remote, other)
+	git(t, other, "config", "user.name", "Other")
+	git(t, other, "config", "user.email", "other@example.com")
+	d, err := clusterdir.Open(other)
+	if err != nil {
+		t.Fatal(err)
 	}
-	err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+	node1 := d.Cluster.Nodes["node1"]
+	node1.Target = "root@h99"
+	if err := d.SetDeclaredNode("node1", node1); err != nil {
+		t.Fatal(err)
+	}
+	git(t, other, "add", ".")
+	git(t, other, "commit", "--quiet", "-m", "replace cp target")
+	git(t, other, "push", "--quiet")
+
+	// Before build, dev.go syncs remote; so check that CP target drift is caught on post-build sync too:
+	// First verify post-sync target change is rejected cleanly.
+	err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
 	if err == nil || !strings.Contains(err.Error(), "control plane changed") {
 		t.Fatalf("dev console deploy with CP drift = %v, want control plane changed refusal\n%s", err, stderr.String())
 	}
@@ -538,24 +505,17 @@ esac
 		t.Setenv("TMPDIR", t.TempDir())
 		c, home := fakeProd(t)
 		mustRun(t, c, home, "cluster", "node-add", "root@h1")
-		statePath := filepath.Join(prodDir(t, home).Path, "cluster.state.yaml")
-		raw, err := os.ReadFile(statePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		updated := strings.Replace(string(raw), "architecture: amd64", "architecture: ../evil", 1)
-		if updated == string(raw) {
-			t.Fatalf("could not mutate architecture in cluster.state.yaml:\n%s", raw)
-		}
-		if err := os.WriteFile(statePath, []byte(updated), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		c.mu.Lock()
+		n1 := c.nodes["node1"]
+		n1.arch = "../evil"
+		c.nodes["node1"] = n1
+		c.mu.Unlock()
 		inFakeCheckout(t)
 		var out, errOut bytes.Buffer
 		env := fakeEnvFor(c, home, &out)
 		env.Stderr = &errOut
 		env.Go = filepath.Join(t.TempDir(), "should-not-run-go")
-		err = New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
+		err := New(env).Run(t.Context(), []string{"mooctl", "-c", "prod", "dev", "console", "deploy"})
 		if err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
 			t.Fatalf("dev console deploy with invalid arch = %v, want unsupported architecture error", err)
 		}

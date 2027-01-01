@@ -21,6 +21,7 @@ const (
 	sectionNone     navSection = ""
 	sectionProjects navSection = "projects"
 	sectionNodes    navSection = "nodes"
+	sectionCluster  navSection = "cluster"
 	sectionSystem   navSection = "system"
 )
 
@@ -32,12 +33,15 @@ type shell struct {
 	Drawer            []drawerProject
 	Breadcrumbs       []breadcrumb
 	Problem           string
+	CanManageCluster  bool
 }
 
 func (s shell) MenuLabel() string {
 	switch s.Section {
 	case sectionNodes:
 		return "Nodes"
+	case sectionCluster:
+		return "Cluster"
 	case sectionSystem:
 		return "System"
 	}
@@ -55,6 +59,7 @@ func (s shell) MenuLabel() string {
 
 func (s shell) ProjectsActive() bool { return s.Section == sectionProjects && s.ActiveProject == "" }
 func (s shell) NodesActive() bool    { return s.Section == sectionNodes }
+func (s shell) ClusterActive() bool  { return s.Section == sectionCluster }
 func (s shell) SystemActive() bool   { return s.Section == sectionSystem }
 
 type drawerProject struct {

@@ -91,13 +91,6 @@ func checkClusterComponents(c Components, features Features) (Components, error)
 	return c, nil
 }
 
-func checkStateComponents(c Components) (Components, error) {
-	if err := checkComponentVersions(c); err != nil {
-		return Components{}, err
-	}
-	return c, nil
-}
-
 func componentsNode(c Components) *yaml.Node {
 	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	if c.Server != "" {

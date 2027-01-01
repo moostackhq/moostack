@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/moostackhq/moostack/internal/model"
 )
@@ -25,6 +26,7 @@ type Reader interface {
 
 type Capabilities struct {
 	MetricsServer    bool
+	InClusterBuilds  bool
 	StorageProviders []model.StorageProviderSpec
 }
 
@@ -32,14 +34,18 @@ type Orchestrator interface {
 	Reader
 
 	Capabilities() Capabilities
+	IsReservedScope(name string) bool
 	ClusterState(ctx context.Context) (model.ClusterState, error)
 	ReconcileACME(ctx context.Context, acme model.ACMEConfig, nodes []model.Node, tell func(Progress)) error
 	ReconcileFeatures(ctx context.Context, want model.ClusterFeatures, tell func(Progress)) error
 	ReconcileStorage(ctx context.Context, want model.StorageConfig, tell func(Progress)) error
+	StorageCredentials(ctx context.Context, provider string) (map[string]string, error)
 
 	Check(app model.App) error
 	CheckOnCluster(ctx context.Context, app model.App) error
 	App(ctx context.Context, app model.AppRef) (model.AppState, error)
+	AppSecrets(ctx context.Context, app model.AppRef) (map[string]string, error)
+	PutAppSecrets(ctx context.Context, app model.AppRef, secrets map[string]string) error
 	Deploy(ctx context.Context, app model.App, tell func(Progress)) error
 	Certificate(ctx context.Context, app model.AppRef, hosts []string, tell func(Progress)) error
 	Remove(ctx context.Context, app model.AppRef, tell func(Progress)) error
@@ -48,8 +54,23 @@ type Orchestrator interface {
 
 	Preflight(ctx context.Context, host Host, want NodeRequest) (model.Node, error)
 	AddNode(ctx context.Context, host Host, n model.Node, tell func(Progress)) error
+	JoinNode(ctx context.Context, host Host, n model.Node, bundle model.JoinBundle, tell func(Progress)) error
 	RemoveNode(ctx context.Context, name string, host Host, o RemoveOptions, tell func(Progress)) error
 	Uninstall(ctx context.Context, host Host, n model.Node) error
+
+	CreateJoinToken(ctx context.Context, ttl time.Duration) (model.JoinToken, error)
+	DeleteJoinToken(ctx context.Context, id string) error
+	ReconcileNodeIsolation(ctx context.Context, pending []model.Node, leaving string) error
+	ReconcileNodeCertificates(ctx context.Context, acme model.ACMEConfig, added model.Node, leaving string) error
+	DrainNode(ctx context.Context, name string, o RemoveOptions, tell func(Progress)) error
+	UncordonNode(ctx context.Context, name string) error
+	DeleteNode(ctx context.Context, name string, tell func(Progress)) error
+	WaitNodeReady(ctx context.Context, n model.Node, tell func(Progress)) error
+	NodeVolumes(ctx context.Context, name string) ([]string, error)
+	RenderWorkerJoinScript(cfg model.WorkerJoinScriptConfig) (string, error)
+	RenderWorkerJoinPayload(n model.Node, bundle model.JoinBundle) (model.WorkerJoinPayload, error)
+	NodeUninstallCommand() string
+	ServerTLSCA(ctx context.Context) (string, error)
 
 	RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(Progress)) error
 	ConsoleToken(ctx context.Context) (string, error)
@@ -57,6 +78,8 @@ type Orchestrator interface {
 	BackfillAppExecAccess(ctx context.Context) error
 	ServeConsoleAt(ctx context.Context, host string) error
 	ServeDefaultHostsUnder(ctx context.Context, domain string) error
+
+	RunBuildJob(ctx context.Context, spec model.BuildJobSpec, onLog func(line string)) (model.BuildJobResult, error)
 }
 
 var ErrNoApp = errors.New("no such app")
@@ -69,27 +92,93 @@ var ErrLockLost = errors.New("the connection that holds the operation lock dropp
 
 type lockKey struct{}
 
+type pendingNodesKey struct{}
+
+type deployIDKey struct{}
+
+func WithDeployID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, deployIDKey{}, id)
+}
+
+func DeployID(ctx context.Context) string {
+	id, _ := ctx.Value(deployIDKey{}).(string)
+	return id
+}
+
+func WithPendingNodes(ctx context.Context, nodes []model.Node) context.Context {
+	cloned := []model.Node{}
+	if len(nodes) > 0 {
+		cloned = slices.Clone(nodes)
+	}
+	return context.WithValue(ctx, pendingNodesKey{}, cloned)
+}
+
+func PendingNodes(ctx context.Context) ([]model.Node, bool) {
+	nodes, ok := ctx.Value(pendingNodesKey{}).([]model.Node)
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(nodes), true
+}
+
+type lockNode struct {
+	lost     <-chan struct{}
+	combined <-chan struct{}
+	parent   *lockNode
+}
+
 func WithLock(ctx context.Context, lost <-chan struct{}) context.Context {
 	if lost == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, lockKey{}, lost)
+	prev, _ := ctx.Value(lockKey{}).(*lockNode)
+	combined := lost
+	if prev != nil {
+		merged := make(chan struct{})
+		parentCh := prev.combined
+		go func() {
+			select {
+			case <-lost:
+				close(merged)
+			case <-parentCh:
+				close(merged)
+			case <-ctx.Done():
+				select {
+				case <-lost:
+					close(merged)
+				case <-parentCh:
+					close(merged)
+				default:
+				}
+			}
+		}()
+		combined = merged
+	}
+	return context.WithValue(ctx, lockKey{}, &lockNode{lost: lost, combined: combined, parent: prev})
 }
 
 func LockLost(ctx context.Context) <-chan struct{} {
-	lost, _ := ctx.Value(lockKey{}).(<-chan struct{})
-	return lost
+	node, _ := ctx.Value(lockKey{}).(*lockNode)
+	if node == nil {
+		return nil
+	}
+	return node.combined
 }
 
 func IsLockLost(ctx context.Context, err error) bool {
 	if errors.Is(err, ErrLockLost) || errors.Is(context.Cause(ctx), ErrLockLost) {
 		return true
 	}
-	if lost := LockLost(ctx); lost != nil {
-		select {
-		case <-lost:
-			return true
-		default:
+	for node, _ := ctx.Value(lockKey{}).(*lockNode); node != nil; node = node.parent {
+		if node.lost != nil {
+			select {
+			case <-node.lost:
+				return true
+			default:
+			}
 		}
 	}
 	return false

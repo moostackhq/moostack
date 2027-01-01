@@ -33,6 +33,13 @@ func Push(ctx context.Context, layouts map[string]string, host, repo string, dia
 		return "", fmt.Errorf("pushing to the cluster's registry at %s: %w", host, err)
 	}
 	defer closeIdle()
+	return PushWithTransport(ctx, layouts, host, repo, tr, progress)
+}
+
+func PushWithTransport(ctx context.Context, layouts map[string]string, host, repo string, tr http.RoundTripper, progress func(complete, total int64)) (string, error) {
+	if tr == nil {
+		return "", errors.New("registry push transport is required")
+	}
 	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
 	arches := make([]string, 0, len(layouts))
 	for arch := range layouts {
@@ -134,6 +141,71 @@ func Tag(ctx context.Context, host, repo, digest, tag string, dial Dial, tlsCfg 
 		return fmt.Errorf("tagging %s in the cluster's registry at %s: %w", repo, host, err)
 	}
 	return nil
+}
+
+// AssembleIndex builds and pushes an OCI image index referencing existing
+// single-architecture manifests in repo (keyed by arch -> sha256 hex digest)
+// and tags it with the resulting index digest hex.
+func AssembleIndex(ctx context.Context, host, repo string, archDigests map[string]string, dial Dial, tlsCfg TLS) (string, error) {
+	tr, closeIdle, err := httpTransport(dial, tlsCfg)
+	if err != nil {
+		return "", fmt.Errorf("assembling index in the cluster's registry at %s: %w", host, err)
+	}
+	defer closeIdle()
+	return AssembleIndexWithTransport(ctx, host, repo, archDigests, tr)
+}
+
+func AssembleIndexWithTransport(ctx context.Context, host, repo string, archDigests map[string]string, tr http.RoundTripper) (string, error) {
+	if tr == nil {
+		return "", errors.New("registry transport is required")
+	}
+	if len(archDigests) == 0 {
+		return "", errors.New("at least one architecture digest is required")
+	}
+	opts := []remote.Option{remote.WithContext(ctx), remote.WithTransport(tr)}
+	idx := mutate.IndexMediaType(empty.Index, types.OCIImageIndex)
+	arches := make([]string, 0, len(archDigests))
+	for arch := range archDigests {
+		arches = append(arches, arch)
+	}
+	slices.Sort(arches)
+	for _, arch := range arches {
+		digestHex := strings.TrimPrefix(archDigests[arch], "sha256:")
+		ref, err := name.NewDigest(host + "/" + repo + "@sha256:" + digestHex)
+		if err != nil {
+			return "", fmt.Errorf("invalid manifest digest for %s: %w", arch, err)
+		}
+		img, err := remote.Image(ref, opts...)
+		if err != nil {
+			remoteIdx, ierr := remote.Index(ref, opts...)
+			if ierr != nil {
+				return "", fmt.Errorf("reading linux/%s manifest: %w", arch, err)
+			}
+			img, err = findImage(remoteIdx, arch)
+			if err != nil {
+				return "", fmt.Errorf("unwrapping linux/%s image from index: %w", arch, err)
+			}
+		} else if err := checkImageArch(img, arch); err != nil {
+			return "", fmt.Errorf("validating linux/%s image: %w", arch, err)
+		}
+		idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
+			Add:        img,
+			Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: arch}},
+		})
+	}
+	digest, err := idx.Digest()
+	if err != nil {
+		return "", err
+	}
+	tag := digest.Hex
+	tagRef, err := name.NewTag(host + "/" + repo + ":" + tag)
+	if err != nil {
+		return "", err
+	}
+	if err := remote.WriteIndex(tagRef, idx, opts...); err != nil {
+		return "", fmt.Errorf("writing multi-arch index to %s: %w", host, err)
+	}
+	return tag, nil
 }
 
 type Dial func(ctx context.Context, addr string) (net.Conn, error)
@@ -350,17 +422,42 @@ func findImage(idx v1.ImageIndex, arch string) (v1.Image, error) {
 			}
 		case d.MediaType.IsImage():
 			if d.Platform != nil && d.Platform.Architecture == arch {
-				return idx.Image(d.Digest)
+				img, err := idx.Image(d.Digest)
+				if err != nil {
+					return nil, err
+				}
+				if err := checkImageArch(img, arch); err != nil {
+					return nil, err
+				}
+				return img, nil
 			}
-			if d.Platform == nil || d.Platform.Architecture != "unknown" {
+			if d.Platform == nil || d.Platform.Architecture == "" {
 				images = append(images, d.Digest)
 			}
 		}
 	}
 	if len(images) == 1 {
-		return idx.Image(images[0])
+		img, err := idx.Image(images[0])
+		if err != nil {
+			return nil, err
+		}
+		if err := checkImageArch(img, arch); err != nil {
+			return nil, err
+		}
+		return img, nil
 	}
 	return nil, errors.New("the layout has no image for it")
+}
+
+func checkImageArch(img v1.Image, arch string) error {
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return fmt.Errorf("reading image config: %w", err)
+	}
+	if cfg != nil && cfg.Architecture != "" && cfg.Architecture != "unknown" && cfg.Architecture != arch {
+		return fmt.Errorf("image architecture %q does not match expected %q", cfg.Architecture, arch)
+	}
+	return nil
 }
 
 func untar(path, dir string) error {

@@ -279,7 +279,7 @@ nodes:
 			},
 			"empty node target": {
 				yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1\nnodes:\n  node1:\n    target: \"\"\n    control_plane: true\n",
-				want: "target: required",
+				want: "target: must not be empty",
 			},
 			"duplicate node target": {
 				yaml: "version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1\nnodes:\n  node1:\n    target: root@same\n    control_plane: true\n  node2:\n    target: root@same\n",
@@ -463,6 +463,134 @@ func FuzzClusterRoundTrip(f *testing.F) {
 		}
 		if !got.Cluster.Equal(want) {
 			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got.Cluster, want)
+		}
+	})
+}
+
+func TestClusterOptionalNodeTargetAndMarshalRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	want := clusterdir.Cluster{
+		Ref:    "prod",
+		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+		Domain: "c1.example.com",
+		ACME:   clusterdir.ACME{Email: "ops@example.com"},
+		Nodes: map[string]clusterdir.DeclaredNode{
+			"node1": {Target: "root@h1", ControlPlane: true},
+			"node2": {},
+			"node3": {PrivateAddress: netip.MustParseAddr("10.0.0.4")},
+		},
+		Features: clusterdir.Features{MetricsServer: true},
+		Storage: clusterdir.Storage{
+			Default: "block",
+			Providers: map[string]clusterdir.StorageProviderConfig{
+				"block": {
+					Version: "v2.25.0",
+					Values: map[string]string{
+						"token": "${secrets.BLOCK_TOKEN}",
+					},
+				},
+			},
+		},
+		Components: clusterdir.Components{
+			Server:        "v0.2.0",
+			Zot:           "v2.1.15",
+			CertManager:   "v1.19.2",
+			MetricsServer: "v0.8.1",
+		},
+	}
+
+	raw, err := clusterdir.MarshalCluster(want)
+	if err != nil {
+		t.Fatalf("MarshalCluster: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "target: \"\"") {
+		t.Fatalf("MarshalCluster emitted empty target:\n%s", text)
+	}
+	if !strings.Contains(text, "${secrets.BLOCK_TOKEN}") {
+		t.Fatalf("MarshalCluster missing secret reference:\n%s", text)
+	}
+	got, err := clusterdir.ParseCluster(raw)
+	if err != nil {
+		t.Fatalf("ParseCluster(MarshalCluster): %v\n%s", err, text)
+	}
+	if !got.Equal(want) {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+
+	cpNoTarget := clusterdir.Cluster{
+		Ref:    "prod",
+		Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+		Nodes: map[string]clusterdir.DeclaredNode{
+			"node1": {ControlPlane: true},
+			"node2": {},
+		},
+	}
+	rawCP, err := clusterdir.MarshalCluster(cpNoTarget)
+	if err != nil {
+		t.Fatalf("MarshalCluster(cpNoTarget): %v", err)
+	}
+	gotCP, err := clusterdir.ParseCluster(rawCP)
+	if err != nil {
+		t.Fatalf("ParseCluster(cpNoTarget): %v\n%s", err, string(rawCP))
+	}
+	if !gotCP.Equal(cpNoTarget) {
+		t.Fatalf("cpNoTarget mismatch:\ngot:  %+v\nwant: %+v", gotCP, cpNoTarget)
+	}
+
+	dir := filepath.Join(t.TempDir(), "prod")
+	d, err := clusterdir.Init(dir, want)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{PrivateAddress: netip.MustParseAddr("10.0.0.9")}); err != nil {
+		t.Fatalf("SetDeclaredNode with empty target: %v", err)
+	}
+	reopened, err := clusterdir.Open(dir)
+	if err != nil {
+		t.Fatalf("Open after SetDeclaredNode: %v", err)
+	}
+	if reopened.Cluster.Nodes["node2"].Target != "" || reopened.Cluster.Nodes["node2"].PrivateAddress != netip.MustParseAddr("10.0.0.9") {
+		t.Fatalf("reopened node2 = %+v", reopened.Cluster.Nodes["node2"])
+	}
+
+	if _, err := clusterdir.ParseCluster([]byte("version: \"1.0\"\nref: prod\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nnodes:\n  node1:\n    target: root@h1\n    control_plane: true\n  node2:\n    target: \"\"\n")); err == nil {
+		t.Fatal("ParseCluster accepted explicit empty target on worker, want error")
+	}
+}
+
+func FuzzClusterOptionalTargetMarshal(f *testing.F) {
+	f.Add("node1", "root@h1", "node2", "")
+	f.Add("cp", "", "worker", "")
+	f.Fuzz(func(t *testing.T, n1, t1, n2, t2 string) {
+		if clusterdir.CheckName(n1) != nil || clusterdir.CheckName(n2) != nil || n1 == n2 {
+			return
+		}
+		if (t1 != "" && strings.TrimSpace(t1) == "") || (t2 != "" && strings.TrimSpace(t2) == "") {
+			return
+		}
+		if t1 != "" && t1 == t2 {
+			return
+		}
+		c := clusterdir.Cluster{
+			Ref:    "prod",
+			Engine: clusterdir.Engine{Type: "k3s", Version: "v1.37.2+k3s1"},
+			Nodes: map[string]clusterdir.DeclaredNode{
+				n1: {Target: t1, ControlPlane: true},
+				n2: {Target: t2},
+			},
+		}
+		raw, err := clusterdir.MarshalCluster(c)
+		if err != nil {
+			return
+		}
+		got, err := clusterdir.ParseCluster(raw)
+		if err != nil {
+			t.Fatalf("ParseCluster(MarshalCluster) failed: %v\n%s", err, raw)
+		}
+		if !got.Equal(c) {
+			t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", got, c)
 		}
 	})
 }

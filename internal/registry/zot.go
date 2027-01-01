@@ -109,7 +109,6 @@ StartLimitIntervalSec=0
 ExecStart=/usr/local/bin/zot serve ` + zotConfig + `
 DynamicUser=yes
 StateDirectory=zot
-IPAddressDeny=10.42.0.0/16
 LoadCredential=ca.crt:` + ZotCACert + `
 LoadCredential=server.crt:` + ZotServerCert + `
 LoadCredential=server.key:` + ZotServerKey + `

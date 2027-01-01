@@ -23,8 +23,10 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	ggcrregistry "github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 
@@ -694,6 +696,102 @@ func TestRegistryOperationsEnforceTLS13AndMTLS(t *testing.T) {
 		close(errCh)
 		for err := range errCh {
 			t.Errorf("concurrent mTLS op failed: %v", err)
+		}
+	})
+
+	t.Run("mismatched platform architecture in OCI layout is rejected instead of mislabeled", func(t *testing.T) {
+		t.Parallel()
+		srv, validPKI, _ := mtlsServer(t, ip, ggcrregistry.New())
+		dial := func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		}
+		img, err := random.Image(256, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layDir := filepath.Join(t.TempDir(), "amd64-explicit")
+		p, err := layout.Write(layDir, empty.Index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.AppendImage(img, layout.WithPlatform(v1.Platform{OS: "linux", Architecture: "amd64"})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := registry.Push(t.Context(), map[string]string{"arm64": layDir}, host, "mismatch", dial, validPKI.AdminTLS(), nil); err == nil {
+			t.Fatal("Push accepted explicit amd64 layout as arm64, want platform mismatch error")
+		}
+	})
+
+	t.Run("platformless layout with mismatched image config architecture is rejected", func(t *testing.T) {
+		t.Parallel()
+		srv, validPKI, _ := mtlsServer(t, ip, ggcrregistry.New())
+		dial := func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		}
+		img, err := random.Image(256, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := img.ConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Architecture = "amd64"
+		cfg.OS = "linux"
+		img, err = mutate.ConfigFile(img, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layDir := filepath.Join(t.TempDir(), "amd64-config-only")
+		p, err := layout.Write(layDir, empty.Index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.AppendImage(img); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := registry.Push(t.Context(), map[string]string{"arm64": layDir}, host, "mismatch-cfg", dial, validPKI.AdminTLS(), nil); err == nil {
+			t.Fatal("Push accepted platformless amd64 image config as arm64, want architecture mismatch error")
+		}
+	})
+
+	t.Run("AssembleIndexWithTransport rejects image whose config architecture disagrees with arch key", func(t *testing.T) {
+		t.Parallel()
+		srv, _, baseTR := mtlsServer(t, ip, ggcrregistry.New())
+		tr := baseTR.(*http.Transport).Clone()
+		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+		}
+		t.Cleanup(tr.CloseIdleConnections)
+		img, err := random.Image(256, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := img.ConfigFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Architecture = "amd64"
+		cfg.OS = "linux"
+		img, err = mutate.ConfigFile(img, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dgst, err := img.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref, err := name.NewDigest(host + "/web@" + dgst.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remote.Write(ref, img, remote.WithTransport(tr)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := registry.AssembleIndexWithTransport(t.Context(), host, "web", map[string]string{
+			"arm64": dgst.String(),
+		}, tr); err == nil {
+			t.Fatal("AssembleIndexWithTransport accepted amd64 image under arm64 key, want architecture mismatch error")
 		}
 	})
 }

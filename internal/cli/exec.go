@@ -395,7 +395,15 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 		}
 		return err
 	}
-	cp, ok, err := d.ControlPlane()
+	exit := env.Exit
+	if exit == nil {
+		exit = func(int) {}
+	}
+	resolveCtx, stopResolve := interrupt.Context(ctx, func(code int) {
+		exit(code)
+	})
+	cp, ok, err := resolveControlPlaneSSH(resolveCtx, env, d, true)
+	stopResolve()
 	if err != nil {
 		return err
 	}
@@ -408,10 +416,6 @@ func runExec(ctx context.Context, env Env, cmd *cli.Command) error {
 	defer et.restore()
 	defer et.stopResize()
 
-	exit := env.Exit
-	if exit == nil {
-		exit = func(int) {}
-	}
 	ctx, stopSignals := interrupt.ContextWithCode(ctx, func(int) {
 		et.onFirstSignal()
 	}, func(code int) {

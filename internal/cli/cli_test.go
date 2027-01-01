@@ -809,8 +809,8 @@ func TestCommandsIgnoreDeployYamlClusterKey(t *testing.T) {
 	if out, err := mooctl(t, home, app, "cluster", "status"); err != nil || !strings.Contains(out, "Cluster prod") {
 		t.Errorf("cluster status: %v\n%s", err, out)
 	}
-	if _, err := mooctl(t, home, app, "cluster", "domain"); err == nil || !strings.Contains(err.Error(), "cluster prod has no cluster domain") {
-		t.Errorf("cluster domain: %v, want prod error", err)
+	if out, err := mooctl(t, home, app, "cluster", "storage"); err != nil || !strings.Contains(out, "local (default)") {
+		t.Errorf("cluster storage: %v\n%s", err, out)
 	}
 	if _, err := mooctl(t, home, app, "cluster", "node-remove", "node1"); err == nil || !strings.Contains(err.Error(), "prod") || strings.Contains(err.Error(), "staging") {
 		t.Errorf("cluster node-remove: %v, want prod error", err)

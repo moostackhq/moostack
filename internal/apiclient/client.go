@@ -27,10 +27,12 @@ import (
 )
 
 const (
-	unaryTimeout          = 30 * time.Second
-	dialTimeout           = 5 * time.Second
-	execClientPingPeriod  = 15 * time.Second
-	execClientSilenceWait = 45 * time.Second
+	unaryTimeout               = 30 * time.Second
+	dialTimeout                = 5 * time.Second
+	execClientPingPeriod       = 15 * time.Second
+	execClientSilenceWait      = 45 * time.Second
+	defaultTokenRefreshPeriod  = 10 * time.Minute
+	defaultTokenRefreshTimeout = 30 * time.Second
 )
 
 func noRedirect(*http.Request, []*http.Request) error {
@@ -41,6 +43,7 @@ type StatusError struct {
 	StatusCode int
 	Code       string
 	Message    string
+	Volumes    []string
 }
 
 func (e *StatusError) Error() string {
@@ -51,10 +54,166 @@ func (e *StatusError) Error() string {
 }
 
 type Client struct {
-	baseURL  string
-	token    string
-	http     *http.Client
-	wsDialer *websocket.Dialer
+	baseURL            string
+	tokenMu            sync.RWMutex
+	token              string
+	tokenGen           uint64
+	tokenIssuedAt      time.Time
+	refreshMu          sync.Mutex
+	tokenRefresher     func(context.Context) (string, error)
+	tokenRefreshPeriod time.Duration
+	now                func() time.Time
+	http               *http.Client
+	wsDialer           *websocket.Dialer
+	lockSilenceTimeout time.Duration
+}
+
+// SetTokenRefresher installs a callback used to mint a fresh bearer token
+// proactively before the short-lived token TTL expires and reactively on HTTP 401.
+func (c *Client) SetTokenRefresher(fn func(context.Context) (string, error)) {
+	c.SetTokenRefresherWithPeriod(fn, defaultTokenRefreshPeriod)
+}
+
+// SetTokenRefresherWithPeriod installs a token refresher with a custom proactive
+// refresh interval. A non-positive period disables proactive refresh while keeping
+// reactive 401 refresh enabled.
+func (c *Client) SetTokenRefresherWithPeriod(fn func(context.Context) (string, error), period time.Duration) {
+	c.refreshMu.Lock()
+	c.tokenMu.Lock()
+	c.tokenRefresher = fn
+	c.tokenRefreshPeriod = period
+	if c.tokenIssuedAt.IsZero() {
+		c.tokenIssuedAt = c.nowTime()
+	}
+	c.tokenMu.Unlock()
+	c.refreshMu.Unlock()
+}
+
+func (c *Client) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) currentToken(ctx context.Context) (string, uint64) {
+	c.tokenMu.RLock()
+	tok := c.token
+	gen := c.tokenGen
+	issued := c.tokenIssuedAt
+	refresher := c.tokenRefresher
+	period := c.tokenRefreshPeriod
+	c.tokenMu.RUnlock()
+
+	if refresher != nil && period > 0 && !issued.IsZero() && c.nowTime().Sub(issued) >= period {
+		if refreshed, newGen, err := c.refreshToken(ctx, gen); err == nil {
+			return refreshed, newGen
+		}
+	}
+	return tok, gen
+}
+
+func (c *Client) refreshToken(ctx context.Context, failedGen uint64) (string, uint64, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.tokenMu.RLock()
+	curTok := c.token
+	curGen := c.tokenGen
+	refresher := c.tokenRefresher
+	c.tokenMu.RUnlock()
+
+	if refresher == nil {
+		return curTok, curGen, errors.New("no token refresher configured")
+	}
+	if curGen != failedGen {
+		return curTok, curGen, nil
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, defaultTokenRefreshTimeout)
+	defer cancel()
+	newTok, err := refresher(rctx)
+	if err != nil {
+		return "", curGen, err
+	}
+	newTok = strings.TrimSpace(newTok)
+	if newTok == "" {
+		return "", curGen, errors.New("token refresher returned empty token")
+	}
+
+	c.tokenMu.Lock()
+	c.token = newTok
+	c.tokenGen++
+	c.tokenIssuedAt = c.nowTime()
+	newGen := c.tokenGen
+	c.tokenMu.Unlock()
+	return newTok, newGen, nil
+}
+
+type clientAuthContextKey struct{}
+
+func withClientAuth(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientAuthContextKey{}, true)
+}
+
+func usesClientAuth(ctx context.Context) bool {
+	v, _ := ctx.Value(clientAuthContextKey{}).(bool)
+	return v
+}
+
+func (c *Client) hasTokenRefresher() bool {
+	c.tokenMu.RLock()
+	defer c.tokenMu.RUnlock()
+	return c.tokenRefresher != nil
+}
+
+type authRefreshTransport struct {
+	client *Client
+	base   http.RoundTripper
+}
+
+func (t *authRefreshTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if !usesClientAuth(req.Context()) && req.Header.Get("Authorization") != "" {
+		return base.RoundTrip(req)
+	}
+	tok, gen := t.client.currentToken(req.Context())
+	out := req.Clone(req.Context())
+	if tok != "" {
+		out.Header.Set("Authorization", "Bearer "+tok)
+	}
+	res, err := base.RoundTrip(out)
+	if err != nil || res.StatusCode != http.StatusUnauthorized {
+		return res, err
+	}
+
+	if !t.client.hasTokenRefresher() {
+		return res, nil
+	}
+	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
+		return res, nil
+	}
+
+	newTok, _, rerr := t.client.refreshToken(req.Context(), gen)
+	if rerr != nil {
+		return res, nil
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+	_ = res.Body.Close()
+
+	retryReq := req.Clone(req.Context())
+	if req.Body != nil && req.Body != http.NoBody {
+		body, berr := req.GetBody()
+		if berr != nil {
+			return nil, berr
+		}
+		retryReq.Body = body
+	}
+	retryReq.Header.Set("Authorization", "Bearer "+newTok)
+	return base.RoundTrip(retryReq)
 }
 
 func NewDirect(baseURL, token, certPin string) (*Client, error) {
@@ -343,13 +502,10 @@ func NewSSH(baseURL string, dialTCP func(ctx context.Context, addr string) (net.
 		Proxy:               func(*http.Request) (*url.URL, error) { return nil, nil },
 		DisableKeepAlives:   false,
 	}
-	return &Client{
-		baseURL: norm,
-		token:   token,
-		http: &http.Client{
-			Transport:     transport,
-			CheckRedirect: noRedirect,
-		},
+	c := &Client{
+		baseURL:       norm,
+		token:         token,
+		tokenIssuedAt: time.Now(),
 		wsDialer: &websocket.Dialer{
 			NetDialContext:   netDial,
 			TLSClientConfig:  tlsCfg,
@@ -357,7 +513,12 @@ func NewSSH(baseURL string, dialTCP func(ctx context.Context, addr string) (net.
 			HandshakeTimeout: 15 * time.Second,
 			Subprotocols:     []string{server.ExecSubprotocol},
 		},
-	}, nil
+	}
+	c.http = &http.Client{
+		Transport:     &authRefreshTransport{client: c, base: transport},
+		CheckRedirect: noRedirect,
+	}
+	return c, nil
 }
 
 func NewWithHTTPClient(baseURL, token string, httpClient *http.Client, wsDialer *websocket.Dialer) (*Client, error) {
@@ -374,12 +535,16 @@ func NewWithHTTPClient(baseURL, token string, httpClient *http.Client, wsDialer 
 			Subprotocols:     []string{server.ExecSubprotocol},
 		}
 	}
-	return &Client{
-		baseURL:  norm,
-		token:    token,
-		http:     httpClient,
-		wsDialer: wsDialer,
-	}, nil
+	c := &Client{
+		baseURL:       norm,
+		token:         token,
+		tokenIssuedAt: time.Now(),
+		wsDialer:      wsDialer,
+	}
+	cloned := *httpClient
+	cloned.Transport = &authRefreshTransport{client: c, base: httpClient.Transport}
+	c.http = &cloned
+	return c, nil
 }
 
 func ProbeCertPin(ctx context.Context, baseURL string) (string, error) {
@@ -605,11 +770,19 @@ func (c *Client) Exec(ctx context.Context, ref model.AppRef, o orchestrator.Exec
 	wsURL := fmt.Sprintf("%s/api/v1/apps/%s/%s/%s/exec?%s",
 		wsBase, url.PathEscape(ref.Project), url.PathEscape(ref.Environment), url.PathEscape(ref.Name), q.Encode())
 
+	tok, gen := c.currentToken(ctx)
 	headers := http.Header{}
-	if c.token != "" {
-		headers.Set("Authorization", "Bearer "+c.token)
+	if tok != "" {
+		headers.Set("Authorization", "Bearer "+tok)
 	}
 	conn, res, err := dialWebSocket(ctx, c.wsDialer, wsURL, headers)
+	if err != nil && res != nil && res.StatusCode == http.StatusUnauthorized {
+		if newTok, _, rerr := c.refreshToken(ctx, gen); rerr == nil {
+			_ = res.Body.Close()
+			headers.Set("Authorization", "Bearer "+newTok)
+			conn, res, err = dialWebSocket(ctx, c.wsDialer, wsURL, headers)
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -889,7 +1062,11 @@ func decodeExecStatus(sf server.ExecStatusFrame) error {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respBody any) error {
-	reqCtx, cancel := context.WithTimeout(ctx, unaryTimeout)
+	return c.doJSONWithTimeout(ctx, unaryTimeout, method, path, reqBody, respBody)
+}
+
+func (c *Client) doJSONWithTimeout(ctx context.Context, timeout time.Duration, method, path string, reqBody, respBody any) error {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var body io.Reader
@@ -927,19 +1104,30 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 }
 
 func (c *Client) applyAuth(req *http.Request) {
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	*req = *req.WithContext(withClientAuth(req.Context()))
+	if !c.hasTokenRefresher() {
+		c.tokenMu.RLock()
+		tok := c.token
+		c.tokenMu.RUnlock()
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
 	}
 }
 
 func decodeAPIError(res *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
-	var apiErr server.APIError
+	var apiErr struct {
+		Code    string   `json:"code"`
+		Message string   `json:"message"`
+		Volumes []string `json:"volumes,omitempty"`
+	}
 	if json.Unmarshal(raw, &apiErr) == nil && (apiErr.Code != "" || apiErr.Message != "") {
 		return &StatusError{
 			StatusCode: res.StatusCode,
 			Code:       apiErr.Code,
 			Message:    apiErr.Message,
+			Volumes:    apiErr.Volumes,
 		}
 	}
 	msg := strings.TrimSpace(string(raw))

@@ -24,4 +24,4 @@ Plan for cluster prod:
     Resolved IP: 192.0.2.10
     Default hosts: moved from *.old.example.com to *.new.example.com
   Warnings:
-    - stray node stray is on prod but not in cluster.yaml or cluster.state.yaml; remove it with mooctl -c prod cluster node-remove stray
+    - stray node stray is on prod but not in cluster.yaml or cluster state; remove it with mooctl -c prod cluster node-remove stray

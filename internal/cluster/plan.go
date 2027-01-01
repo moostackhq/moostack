@@ -13,6 +13,7 @@ import (
 
 	"github.com/moostackhq/moostack/internal/buildinfo"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 )
@@ -20,8 +21,6 @@ import (
 var clusterCommitPaths = []string{
 	"cluster.yaml",
 	"cluster.yml",
-	"cluster.state.yaml",
-	"cluster.state.yml",
 }
 
 func isClusterFile(rel string) bool {
@@ -37,56 +36,24 @@ type planExec struct {
 	loseVolumes            bool
 	desired                clusterdir.Cluster
 	beforeCluster          clusterdir.Cluster
-	cpState                clusterdir.Node
+	cpState                Node
 	hasCPState             bool
 	withoutCP              bool
+	plannedState           State
 	hasPlannedState        bool
 	plannedStateEngine     clusterdir.Engine
 	plannedStateComponents clusterdir.Components
 	plannedStateStorage    map[string]string
 	driftPolicy            driftPolicy
-	syncComponents         bool
 	commitMsg              string
 	applyStepKind          StepKind
 	applyStepLabel         string
 
 	secretSnapshot      SecretSnapshot
 	checkSecretSnapshot bool
-	secretWrites        map[string]string
-	unlockedStore       UnlockedSecretStore
-	secretCreator       SecretStoreCreator
+	storageCreds        map[string]map[string]string
 
 	chosenNodeName string
-
-	domainWas string
-
-	storageSet     *storageSetExec
-	storageDefault string
-	storageRemove  *storageRemoveExec
-}
-
-type storageSetExec struct {
-	provider           string
-	targetBackend      string
-	backendSet         bool
-	hasExisting        bool
-	existing           clusterdir.StorageProviderConfig
-	providerOnlyUpdate bool
-	makeDefault        bool
-	provOpts           map[string]string
-	backOpts           map[string]string
-	credRefs           map[string]string
-	wantVer            string
-	desiredCfg         model.StorageConfig
-}
-
-type storageRemoveExec struct {
-	name                string
-	targetProvider      string
-	removeSingleBackend bool
-	forceProvider       bool
-	removedProvCfg      clusterdir.StorageProviderConfig
-	wantStorage         clusterdir.Storage
 }
 
 func (r *Reconciler) Plan(ctx context.Context, dir string, tell func(Event), opts ...PlanOption) (*Plan, error) {
@@ -126,37 +93,16 @@ func (r *Reconciler) PlanChange(ctx context.Context, dir string, change Change, 
 			unreachable: v.Unreachable,
 			loseVolumes: v.LoseVolumes,
 		}, &v, tell)
-	case DomainSet:
-		return r.planDomain(ctx, dir, c, tell)
-	case *DomainSet:
-		if c == nil {
-			return nil, ErrInvalidPlan
-		}
-		return r.planDomain(ctx, dir, *c, tell)
-	case StorageSet:
-		return r.planStorageSet(ctx, dir, c, tell)
-	case *StorageSet:
-		if c == nil {
-			return nil, ErrInvalidPlan
-		}
-		return r.planStorageSet(ctx, dir, *c, tell)
-	case StorageDefault:
-		return r.planStorageDefault(ctx, dir, c, tell)
-	case *StorageDefault:
-		if c == nil {
-			return nil, ErrInvalidPlan
-		}
-		return r.planStorageDefault(ctx, dir, *c, tell)
-	case StorageRemove:
-		return r.planStorageRemove(ctx, dir, c, tell)
-	case *StorageRemove:
-		if c == nil {
-			return nil, ErrInvalidPlan
-		}
-		return r.planStorageRemove(ctx, dir, *c, tell)
 	default:
 		return nil, fmt.Errorf("cluster: unsupported change %T", change)
 	}
+}
+
+func (r *Reconciler) lookupCPPin(ref string) (hostkeys.ControlPlanePin, bool, error) {
+	if r.deps.HostKeys == nil {
+		return hostkeys.ControlPlanePin{}, false, nil
+	}
+	return r.deps.HostKeys.Lookup(ref)
 }
 
 func (r *Reconciler) checkGitTree(ctx context.Context, dir, ref string, allowClusterFiles bool) (bool, error) {
@@ -192,6 +138,119 @@ func (r *Reconciler) checkExpectedRef(ctx context.Context, dir string, c cluster
 	return nil
 }
 
+func fallbackStateWithoutCP(c clusterdir.Cluster, pin hostkeys.ControlPlanePin, cpNode Node) State {
+	return State{
+		Engine:     c.Engine,
+		Components: c.Components,
+		Nodes:      NodesFromPin(pin, cpNode),
+	}
+}
+
+func enrichServerSnapshot(snap State, cpNode Node, desired clusterdir.Cluster, liveNodes []model.NodeState) State {
+	if len(snap.Nodes) == 0 && cpNode.Name != "" {
+		snap.Nodes = []Node{cpNode}
+	}
+	for i := range snap.Nodes {
+		if snap.Nodes[i].Name == cpNode.Name {
+			snap.Nodes[i].ControlPlane = true
+			if snap.Nodes[i].HostKey == nil && snap.Nodes[i].HostKeyError == nil {
+				snap.Nodes[i].HostKey = cpNode.HostKey
+			}
+			if snap.Nodes[i].Target == "" {
+				snap.Nodes[i].Target = cpNode.Target
+			}
+			if !snap.Nodes[i].PrivateAddress.IsValid() {
+				snap.Nodes[i].PrivateAddress = cpNode.PrivateAddress
+			}
+			if !snap.Nodes[i].PublicAddress.IsValid() {
+				snap.Nodes[i].PublicAddress = cpNode.PublicAddress
+			}
+		}
+	}
+	if cpNode.Name != "" && !slices.ContainsFunc(snap.Nodes, func(n Node) bool { return n.ControlPlane }) {
+		snap.Nodes = append(snap.Nodes, cpNode)
+		SortNodes(snap.Nodes)
+	}
+	return mergeDeclaredLiveNodes(snap, desired, liveNodes)
+}
+
+func (r *Reconciler) loadAuthoritativeState(
+	ctx context.Context,
+	d *clusterdir.Dir,
+	cpClient Host,
+	cpNode Node,
+	orch Orchestrator,
+	liveNodes []model.NodeState,
+	liveState model.ClusterState,
+	pin hostkeys.ControlPlanePin,
+) (State, bool, error) {
+	if r.deps.NodeServer != nil && cpClient != nil && orch != nil {
+		srv, cleanup, err := r.deps.NodeServer(ctx, cpClient, cpNode, d.Cluster, orch)
+		if err != nil {
+			return State{}, false, err
+		}
+		defer cleanup()
+		snap, ok, err := srv.ClusterSnapshot(ctx)
+		if err != nil {
+			return State{}, false, err
+		}
+		if ok {
+			snap = enrichServerSnapshot(snap, cpNode, d.Cluster, liveNodes)
+			snap.FromServer = true
+			return snap, true, nil
+		}
+	}
+	st, ok := StateFromServer(nil, nil, liveNodes, liveState, &pin)
+	if !ok {
+		return fallbackStateWithoutCP(d.Cluster, pin, cpNode), true, nil
+	}
+	if st.Engine.Type == "" {
+		st.Engine.Type = d.Cluster.Engine.Type
+	}
+	if st.Engine.Version == "" {
+		st.Engine.Version = d.Cluster.Engine.Version
+	}
+	st = mergeDeclaredLiveNodes(st, d.Cluster, liveNodes)
+	return st, true, nil
+}
+
+func mergeDeclaredLiveNodes(st State, desired clusterdir.Cluster, liveNodes []model.NodeState) State {
+	seen := make(map[string]bool, len(st.Nodes))
+	for _, n := range st.Nodes {
+		seen[n.Name] = true
+	}
+	added := false
+	for _, ln := range liveNodes {
+		if seen[ln.Name] {
+			continue
+		}
+		decl, ok := desired.Nodes[ln.Name]
+		if !ok {
+			continue
+		}
+		priv, _ := netip.ParseAddr(strings.TrimSpace(ln.Address))
+		if !priv.IsValid() {
+			priv = decl.PrivateAddress
+		}
+		pub, _ := netip.ParseAddr(strings.TrimSpace(ln.PublicAddress))
+		st.Nodes = append(st.Nodes, Node{
+			Name:           ln.Name,
+			Target:         decl.Target,
+			ControlPlane:   ln.ControlPlane || decl.ControlPlane,
+			PrivateAddress: priv,
+			PublicAddress:  pub,
+			Architecture:   ln.Architecture,
+			MemoryMiB:      ln.MemoryMiB,
+		})
+		seen[ln.Name] = true
+		added = true
+	}
+	if added {
+		SortNodes(st.Nodes)
+	}
+	return st
+}
+
 func (r *Reconciler) planDeclarativeOrNode(
 	ctx context.Context,
 	dir string,
@@ -205,10 +264,6 @@ func (r *Reconciler) planDeclarativeOrNode(
 	if err != nil {
 		return nil, err
 	}
-	state, hasState, err := d.State()
-	if err != nil {
-		return nil, err
-	}
 
 	var connectStepLabel string
 	var connectStep StepKind
@@ -217,6 +272,11 @@ func (r *Reconciler) planDeclarativeOrNode(
 	var strayRemove string
 	var chosenNodeName string
 	var commitMsg string
+
+	initialPin, initialHasPin, err := r.lookupCPPin(d.Cluster.Ref)
+	if err != nil {
+		return nil, err
+	}
 
 	switch op {
 	case OpApply:
@@ -230,31 +290,39 @@ func (r *Reconciler) planDeclarativeOrNode(
 		if _, err := r.checkGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
 			return nil, err
 		}
-		if err := checkClusterVsStateDrift(d.Cluster, state, hasState); err != nil {
-			return nil, err
+		if !initialHasPin && len(d.Cluster.Nodes) > 0 {
+			return nil, &DriftError{
+				Ref:     d.Cluster.Ref,
+				Items:   []DriftItem{{Category: DriftNode, Kind: DriftUnprovisionedNodes, Count: len(d.Cluster.Nodes)}},
+				Message: fmt.Sprintf("cluster.yaml declares unprovisioned nodes; run mooctl -c %s cluster apply first", d.Cluster.Ref),
+			}
 		}
-		if err := notANode(d.Cluster.Ref, state.Nodes, na.Target); err != nil {
-			return nil, err
+		if initialHasPin {
+			if initialPin.Target == na.Target {
+				return nil, fmt.Errorf("%s is node %s of %s already", na.Target, initialPin.NodeName, d.Cluster.Ref)
+			}
+			for _, name := range sortedMapKeys(initialPin.Nodes) {
+				if initialPin.Nodes[name].Target == na.Target {
+					return nil, fmt.Errorf("%s is node %s of %s already", na.Target, name, d.Cluster.Ref)
+				}
+			}
 		}
 		connectStep = StepConnect
 		connectStepLabel = "Connecting to " + na.Target + " for " + d.Cluster.Ref
 	case OpNodeRemove:
 		nr := nodeChange.(*NodeRemove)
 		removeName = nr.Name
-		_, hasCP, err := d.ControlPlane()
-		if err != nil {
-			return nil, err
-		}
-		if !hasCP && len(state.Nodes) > 0 {
-			return nil, fmt.Errorf("cluster %s's directory has nodes but no control plane", d.Cluster.Ref)
-		}
 		if _, err := r.checkGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
 			return nil, err
 		}
-		if err := checkClusterVsStateDrift(d.Cluster, state, hasState); err != nil {
-			return nil, err
-		}
-		if !hasCP {
+		if !initialHasPin {
+			if len(d.Cluster.Nodes) > 0 {
+				return nil, &DriftError{
+					Ref:     d.Cluster.Ref,
+					Items:   []DriftItem{{Category: DriftNode, Kind: DriftUnprovisionedNodes, Count: len(d.Cluster.Nodes)}},
+					Message: fmt.Sprintf("cluster.yaml declares unprovisioned nodes; run mooctl -c %s cluster apply first", d.Cluster.Ref),
+				}
+			}
 			return nil, fmt.Errorf("cluster %s has no node %s", d.Cluster.Ref, nr.Name)
 		}
 		emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Removing %s from %s", nr.Name, d.Cluster.Ref)})
@@ -300,51 +368,40 @@ func (r *Reconciler) planDeclarativeOrNode(
 		return nil, err
 	}
 
-	state, hasState, err = d.State()
-	if err != nil {
-		return nil, err
-	}
-	if shortcut {
-		if err := checkClusterVsStateDrift(d.Cluster, state, hasState); err != nil {
-			return nil, err
-		}
-	}
-
 	ref := d.Cluster.Ref
-	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
-	var stateCP clusterdir.Node
-	hasStateCP := false
-	for _, n := range state.Nodes {
-		stateByName[n.Name] = n
-		if n.ControlPlane {
-			stateCP = n
-			hasStateCP = true
-		}
-	}
-	if hasState && !hasStateCP && len(state.Nodes) > 0 {
-		return nil, fmt.Errorf("cluster %s's directory has nodes but no control plane", ref)
-	}
-
 	if _, err := r.deps.Orchestrator(nil, OrchestratorSpec{Engine: d.Cluster.Engine}); err != nil {
 		return nil, err
 	}
-	versions, err := ResolveVersions(r.deps.Build, d.Cluster, state, hasState)
+
+	pin, hasPin, err := r.lookupCPPin(ref)
 	if err != nil {
 		return nil, err
 	}
 
-	var cpClient Host
-	var liveNodes []model.NodeState
-	var liveNodeNames []string
-	var liveState model.ClusterState
-	hasLiveState := false
-	withoutCP := false
-	var cpTargetUpdate *PlannedTargetUpdate
+	var (
+		state          State
+		hasState       bool
+		stateCP        Node
+		hasStateCP     bool
+		cpClient       Host
+		liveNodes      []model.NodeState
+		liveNodeNames  []string
+		liveState      model.ClusterState
+		hasLiveState   bool
+		withoutCP      bool
+		cpTargetUpdate *PlannedTargetUpdate
+		orch           Orchestrator
+	)
 
-	if hasStateCP {
+	if hasPin {
+		stateCP, err = NodeFromControlPlanePin(pin)
+		if err != nil {
+			return nil, fmt.Errorf("reading pinned control plane host key for %s: %w", ref, err)
+		}
+		hasStateCP = true
 		cpTarget := stateCP.Target
 		if !shortcut {
-			if declCP, ok := d.Cluster.Nodes[stateCP.Name]; ok && declCP.Target != stateCP.Target {
+			if declCP, ok := d.Cluster.Nodes[stateCP.Name]; ok && declCP.Target != "" && declCP.Target != stateCP.Target {
 				cpTarget = declCP.Target
 				cpTargetUpdate = &PlannedTargetUpdate{
 					Name:         stateCP.Name,
@@ -362,17 +419,20 @@ func (r *Reconciler) planDeclarativeOrNode(
 			}
 			if cpTargetUpdate != nil && errors.Is(err, ErrHostKeyMismatch) {
 				return nil, fmt.Errorf(
-					"node %s: target %s SSH host key does not match pinned host_key in %s: %w",
-					stateCP.Name, cpTarget, clusterdir.StateFileName, err,
+					"node %s: target %s SSH host key does not match pinned SSH host key: %w",
+					stateCP.Name, cpTarget, err,
 				)
 			}
-			if cfg.unreachable && r.canProceedWithoutCP(ctx, d.Path, d.Cluster, state, shortcut, removeName) {
+			fallback := fallbackStateWithoutCP(d.Cluster, pin, stateCP)
+			if cfg.unreachable && r.canProceedWithoutCP(ctx, d.Path, d.Cluster, fallback, shortcut, removeName) {
 				withoutCP = true
 				cpTargetUpdate = nil
+				state = fallback
+				hasState = true
 			} else {
 				if shortcut {
 					if removeName != "" {
-						if _, inDir := findNode(state.Nodes, removeName); inDir {
+						if _, inDir := findNode(fallback.Nodes, removeName); inDir {
 							return nil, fmt.Errorf(
 								"%s: %s: %w\nPass --unreachable to remove nodes from %s without the control plane.",
 								ref, stateCP.Name, err, ref,
@@ -392,18 +452,17 @@ func (r *Reconciler) planDeclarativeOrNode(
 		}
 	}
 
-	var orch Orchestrator
 	if cpClient != nil {
 		orch, err = r.deps.Orchestrator(cpClient, OrchestratorSpec{
-			Engine:             versions.Engine,
-			CertManagerVersion: versions.CertManager,
+			Engine:             d.Cluster.Engine,
+			CertManagerVersion: d.Cluster.Components.CertManager,
 			ACME:               d.Cluster.ACME,
 			ControlPlane:       stateCP.PrivateAddress,
 		})
 		if err != nil {
 			return nil, err
 		}
-		removingLastCP := len(state.Nodes) == 1 && (len(d.Cluster.Nodes) == 0 || (shortcut && removeName == stateCP.Name))
+		removingLastCP := len(d.Cluster.Nodes) == 0 || (shortcut && removeName == stateCP.Name && len(d.Cluster.Nodes) <= 1)
 		liveNodes, err = orch.Nodes(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -415,6 +474,20 @@ func (r *Reconciler) planDeclarativeOrNode(
 		} else {
 			for _, ln := range liveNodes {
 				liveNodeNames = append(liveNodeNames, ln.Name)
+				if ln.Name == stateCP.Name {
+					if !stateCP.PrivateAddress.IsValid() {
+						stateCP.PrivateAddress, _ = netip.ParseAddr(strings.TrimSpace(ln.Address))
+					}
+					if !stateCP.PublicAddress.IsValid() {
+						stateCP.PublicAddress, _ = netip.ParseAddr(strings.TrimSpace(ln.PublicAddress))
+					}
+					if stateCP.Architecture == "" {
+						stateCP.Architecture = ln.Architecture
+					}
+					if stateCP.MemoryMiB == 0 {
+						stateCP.MemoryMiB = ln.MemoryMiB
+					}
+				}
 			}
 			liveState, err = orch.ClusterState(ctx)
 			if err != nil {
@@ -428,15 +501,78 @@ func (r *Reconciler) planDeclarativeOrNode(
 				hasLiveState = true
 			}
 		}
+		if hasLiveState {
+			state, hasState, err = r.loadAuthoritativeState(ctx, d, cpClient, stateCP, orch, liveNodes, liveState, pin)
+			if err != nil {
+				if !(cfg.unreachable && removingLastCP) {
+					return nil, err
+				}
+				state = fallbackStateWithoutCP(d.Cluster, pin, stateCP)
+				hasState = true
+			}
+		} else {
+			if r.deps.NodeServer != nil {
+				if loaded, ok, lerr := r.loadAuthoritativeState(ctx, d, cpClient, stateCP, orch, liveNodes, liveState, pin); lerr == nil && ok {
+					state, hasState = loaded, true
+				}
+			}
+			if !hasState {
+				state = fallbackStateWithoutCP(d.Cluster, pin, stateCP)
+				hasState = true
+			}
+		}
+		for _, n := range state.Nodes {
+			if n.ControlPlane {
+				stateCP = n
+				break
+			}
+		}
+		if stateCP.HostKeyError != nil {
+			return nil, fmt.Errorf("control plane %s: %w", stateCP.Name, stateCP.HostKeyError)
+		}
+		if stateCP.HostKey == nil {
+			return nil, fmt.Errorf("control plane %s: missing pinned SSH host key", stateCP.Name)
+		}
+		cpTargetUpdate = nil
+		if !shortcut {
+			if declCP, ok := d.Cluster.Nodes[stateCP.Name]; ok && declCP.Target != "" && declCP.Target != stateCP.Target {
+				cpTargetUpdate = &PlannedTargetUpdate{
+					Name:         stateCP.Name,
+					ControlPlane: true,
+					OldTarget:    stateCP.Target,
+					NewTarget:    declCP.Target,
+					HostKey:      stateCP.HostKey,
+				}
+			}
+		}
+		if !cfg.dryRun && r.deps.HostKeys != nil && stateCP.Target != "" && stateCP.Target != pin.Target && stateCP.HostKey != nil {
+			_ = r.deps.HostKeys.Save(PinFromState(d.Cluster.Ref, stateCP, state.Nodes))
+		}
 	} else if !withoutCP {
 		orch, err = r.deps.Orchestrator(nil, OrchestratorSpec{
-			Engine:             versions.Engine,
-			CertManagerVersion: versions.CertManager,
+			Engine:             d.Cluster.Engine,
+			CertManagerVersion: d.Cluster.Components.CertManager,
 			ACME:               d.Cluster.ACME,
 		})
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	if shortcut {
+		if err := checkClusterVsStateDrift(d.Cluster, state, hasState); err != nil {
+			return nil, err
+		}
+	}
+
+	stateByName := make(map[string]Node, len(state.Nodes))
+	for _, n := range state.Nodes {
+		stateByName[n.Name] = n
+	}
+
+	versions, err := ResolveVersions(r.deps.Build, d.Cluster, state, hasState)
+	if err != nil {
+		return nil, err
 	}
 
 	policy := driftPolicy{allowStorageNotReady: cfg.unreachable}
@@ -454,11 +590,11 @@ func (r *Reconciler) planDeclarativeOrNode(
 		if err := notANode(ref, state.Nodes, na.Target); err != nil {
 			return nil, err
 		}
-		hasCP := slices.ContainsFunc(state.Nodes, func(n clusterdir.Node) bool { return n.ControlPlane })
+		hasCP := slices.ContainsFunc(state.Nodes, func(n Node) bool { return n.ControlPlane })
 		nodeName := na.Name
 		if nodeName == "" {
 			nodeName = freeName(state.Nodes, d.Cluster.Nodes, liveNodeNames)
-		} else if slices.Contains(liveNodeNames, nodeName) && !slices.ContainsFunc(state.Nodes, func(n clusterdir.Node) bool { return n.Name == nodeName }) {
+		} else if slices.Contains(liveNodeNames, nodeName) && !slices.ContainsFunc(state.Nodes, func(n Node) bool { return n.Name == nodeName }) {
 			return nil, &StrayNodeCollisionError{Ref: ref, Node: nodeName}
 		}
 		for _, n := range state.Nodes {
@@ -544,7 +680,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 		if decl.ControlPlane != stNode.ControlPlane {
 			return nil, fmt.Errorf("cannot change control_plane on provisioned node %s", name)
 		}
-		if decl.PrivateAddress.IsValid() && decl.PrivateAddress != stNode.PrivateAddress {
+		if decl.PrivateAddress.IsValid() && stNode.PrivateAddress.IsValid() && decl.PrivateAddress != stNode.PrivateAddress {
 			return nil, fmt.Errorf("cannot change private_address on provisioned node %s from %s to %s", name, stNode.PrivateAddress, decl.PrivateAddress)
 		}
 	}
@@ -582,6 +718,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 			cpState:                stateCP,
 			hasCPState:             hasStateCP,
 			withoutCP:              withoutCP,
+			plannedState:           state,
 			hasPlannedState:        hasState,
 			plannedStateEngine:     state.Engine,
 			plannedStateComponents: state.Components,
@@ -604,11 +741,15 @@ func (r *Reconciler) planDeclarativeOrNode(
 			_, inState := stateByName[name]
 			if inState && !liveSet[name] {
 				return nil, fmt.Errorf(
-					"node %s is in cluster.yaml and %s but is missing from the live cluster; remove it from cluster.yaml and apply before re-adding it",
-					name, clusterdir.StateFileName,
+					"node %s is in cluster.yaml and server state but is missing from the live cluster; remove it from cluster.yaml and apply before re-adding it",
+					name,
 				)
 			}
 			if !inState && liveSet[name] {
+				decl := desired.Nodes[name]
+				if decl.Target == "" && !decl.ControlPlane {
+					continue
+				}
 				return nil, &StrayNodeCollisionError{Ref: ref, Node: name}
 			}
 		}
@@ -648,7 +789,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 	for _, name := range sortedMapKeys(desired.Nodes) {
 		decl := desired.Nodes[name]
 		stNode, ok := stateByName[name]
-		if !ok || stNode.ControlPlane || decl.Target == stNode.Target {
+		if !ok || stNode.ControlPlane || decl.Target == "" || decl.Target == stNode.Target {
 			continue
 		}
 		for _, other := range state.Nodes {
@@ -659,6 +800,12 @@ func (r *Reconciler) planDeclarativeOrNode(
 				)
 			}
 		}
+		if stNode.HostKeyError != nil {
+			return nil, fmt.Errorf("node %s: %w", name, stNode.HostKeyError)
+		}
+		if stNode.HostKey == nil {
+			return nil, fmt.Errorf("node %s: no pinned SSH host key in cluster state; remove and re-add the node to attach an SSH target", name)
+		}
 		conn, _, err := r.deps.Hosts.Dial(ctx, decl.Target, stNode.HostKey)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -666,8 +813,8 @@ func (r *Reconciler) planDeclarativeOrNode(
 			}
 			if errors.Is(err, ErrHostKeyMismatch) {
 				return nil, fmt.Errorf(
-					"node %s: target %s SSH host key does not match pinned host_key in %s: %w",
-					name, decl.Target, clusterdir.StateFileName, err,
+					"node %s: target %s SSH host key does not match pinned SSH host key: %w",
+					name, decl.Target, err,
 				)
 			}
 			return nil, fmt.Errorf("node %s: %w", name, err)
@@ -685,6 +832,10 @@ func (r *Reconciler) planDeclarativeOrNode(
 	var newNodeNames []string
 	for name := range desired.Nodes {
 		if _, inState := stateByName[name]; !inState {
+			decl := desired.Nodes[name]
+			if hasLiveState && liveSet[name] && decl.Target == "" && !decl.ControlPlane {
+				continue
+			}
 			newNodeNames = append(newNodeNames, name)
 		}
 	}
@@ -700,8 +851,11 @@ func (r *Reconciler) planDeclarativeOrNode(
 
 	for _, name := range newNodeNames {
 		decl := desired.Nodes[name]
+		if decl.Target == "" {
+			return nil, fmt.Errorf("node %s: target is required to provision a new node over SSH (set nodes.%s.target in cluster.yaml)", name, name)
+		}
 		for _, other := range state.Nodes {
-			if other.Target == decl.Target {
+			if other.Target != "" && other.Target == decl.Target {
 				return nil, fmt.Errorf(
 					"node %s: target %s is currently used by provisioned node %s; remove %s first before reusing its target",
 					name, decl.Target, other.Name, other.Name,
@@ -739,7 +893,7 @@ func (r *Reconciler) planDeclarativeOrNode(
 			}
 			return nil, fmt.Errorf("%s: %w", decl.Target, err)
 		}
-		n := clusterdir.Node{
+		n := Node{
 			Name:           name,
 			Target:         decl.Target,
 			ControlPlane:   decl.ControlPlane,
@@ -769,6 +923,9 @@ func (r *Reconciler) planDeclarativeOrNode(
 			continue
 		}
 		if !stNode.ControlPlane {
+			if stNode.Target == "" && !(shortcut && removeName == stNode.Name) {
+				continue
+			}
 			removeWorkerNames = append(removeWorkerNames, stNode.Name)
 		}
 	}
@@ -777,19 +934,21 @@ func (r *Reconciler) planDeclarativeOrNode(
 	for _, name := range removeWorkerNames {
 		stNode := stateByName[name]
 		hostReachable := false
-		if h, err := r.dialNode(ctx, stNode); err != nil {
-			if ctx.Err() != nil {
-				return nil, err
+		if stNode.Target != "" && stNode.HostKey != nil {
+			if h, err := r.dialNode(ctx, stNode); err != nil {
+				if ctx.Err() != nil {
+					return nil, err
+				}
+				if !cfg.unreachable {
+					return nil, fmt.Errorf(
+						"%w\nPass --unreachable to remove %s from %s anyway, leaving %s on it.",
+						err, name, ref, desired.Engine.Type,
+					)
+				}
+			} else {
+				hostReachable = true
+				h.Close()
 			}
-			if !cfg.unreachable {
-				return nil, fmt.Errorf(
-					"%w\nPass --unreachable to remove %s from %s anyway, leaving %s on it.",
-					err, name, ref, desired.Engine.Type,
-				)
-			}
-		} else {
-			hostReachable = true
-			h.Close()
 		}
 		plan.RemoveWorkers = append(plan.RemoveWorkers, PlannedNodeRemove{
 			Name:          name,
@@ -849,12 +1008,12 @@ func (r *Reconciler) planDeclarativeOrNode(
 			continue
 		}
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf(
-			"stray node %s is on %s but not in cluster.yaml or %s; remove it with mooctl -c %s cluster node-remove %s",
-			stray, ref, clusterdir.StateFileName, ref, stray,
+			"stray node %s is on %s but not in cluster.yaml; remove it with mooctl -c %s cluster node-remove %s",
+			stray, ref, ref, stray,
 		))
 	}
 
-	var projectedNodes []clusterdir.Node
+	var projectedNodes []Node
 	for _, stNode := range state.Nodes {
 		if _, keep := desired.Nodes[stNode.Name]; keep {
 			projectedNodes = append(projectedNodes, stNode)
@@ -939,6 +1098,17 @@ func (r *Reconciler) planDeclarativeOrNode(
 				plan.exec.secretSnapshot = snap
 				plan.exec.checkSecretSnapshot = true
 			}
+			if len(desiredCfg.Providers) > 0 {
+				creds := map[string]map[string]string{}
+				for _, p := range desiredCfg.Providers {
+					if p.Name != "local" && len(p.Credentials) > 0 {
+						creds[p.Name] = maps.Clone(p.Credentials)
+					}
+				}
+				if len(creds) > 0 {
+					plan.exec.storageCreds = creds
+				}
+			}
 			fromDefault := "local"
 			if plan.AddCP == nil {
 				if headCluster, ok := r.deps.Operations.HeadCluster(ctx, d.Path); ok {
@@ -973,21 +1143,15 @@ func (r *Reconciler) planDeclarativeOrNode(
 			}
 		}
 
-		if plan.AddCP == nil && hasState && hasLiveState && !shortcut {
-			msNeedSync := (!desired.Features.MetricsServer && state.Components.MetricsServer != "") ||
-				(desired.Features.MetricsServer && versions.MetricsServer != "" && state.Components.MetricsServer != versions.MetricsServer)
-			storageNeedSync := !maps.Equal(state.Storage, versions.Storage)
-			if msNeedSync || storageNeedSync {
-				plan.exec.syncComponents = true
-				plan.StateDirty = true
-			}
-		}
-
 		liveDomain := ""
 		if plan.AddCP == nil && hasLiveState {
 			liveDomain = liveState.Domain
 		}
-		if !shortcut && desired.Domain != liveDomain {
+		storedDomain := liveDomain
+		if hasState && state.FromServer {
+			storedDomain = state.Domain
+		}
+		if !shortcut && (desired.Domain != liveDomain || (hasState && state.FromServer && desired.Domain != storedDomain)) {
 			doneConnecting()
 			var resolved []netip.Addr
 			if desired.Domain != "" {
@@ -1000,8 +1164,12 @@ func (r *Reconciler) planDeclarativeOrNode(
 					plan.Warnings = append(plan.Warnings, warn)
 				}
 			}
+			fromDomain := liveDomain
+			if hasState && state.FromServer && liveDomain == desired.Domain && storedDomain != desired.Domain {
+				fromDomain = storedDomain
+			}
 			plan.Domain = &PlannedDomainChange{
-				From:     liveDomain,
+				From:     fromDomain,
 				To:       desired.Domain,
 				Resolved: resolved,
 				Nodes:    projectedNodes,
@@ -1017,936 +1185,6 @@ func (r *Reconciler) planDeclarativeOrNode(
 	return plan, nil
 }
 
-func (r *Reconciler) planDomain(ctx context.Context, dir string, change DomainSet, tell func(Event)) (*Plan, error) {
-	domain := change.Domain
-	if domain != "" {
-		if err := clusterdir.CheckDomain(domain); err != nil {
-			return nil, err
-		}
-	}
-	d, err := clusterdir.Open(dir)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := r.checkGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-		return nil, err
-	}
-	if err := r.checkExpectedRef(ctx, d.Path, d.Cluster); err != nil {
-		return nil, err
-	}
-	state, hasState, err := d.State()
-	if err != nil {
-		return nil, err
-	}
-	if err := checkClusterVsStateDrift(d.Cluster, state, hasState); err != nil {
-		return nil, err
-	}
-	was := d.Cluster.Domain
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-	nodes := state.Nodes
-	var resolved []netip.Addr
-	var warnings []string
-	switch {
-	case domain == "" && was == "":
-		emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Removing the domain of %s", d.Cluster.Ref)})
-	case domain == "":
-		emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Removing the domain %s from %s", was, d.Cluster.Ref)})
-	case domain == was:
-		emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Giving %s the domain %s", d.Cluster.Ref, domain)})
-	default:
-		if was == "" {
-			emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Giving %s the domain %s", d.Cluster.Ref, domain)})
-		} else {
-			emit(tell, Event{Kind: EventSay, Message: fmt.Sprintf("Moving %s from the domain %s to %s", d.Cluster.Ref, was, domain)})
-		}
-		var warn string
-		resolved, warn, err = lookupDomain(ctx, r.deps.DNS, domain, nodes, tell)
-		if err != nil {
-			return nil, err
-		}
-		if warn != "" {
-			warnings = append(warnings, warn)
-		}
-	}
-
-	desired := d.Cluster
-	desired.Domain = domain
-	commitMsg := "domain " + domain
-	if domain == "" {
-		commitMsg = "domain --remove"
-	}
-
-	return &Plan{
-		Ref:       d.Cluster.Ref,
-		Engine:    d.Cluster.Engine,
-		CPName:    cp.Name,
-		Operation: OpDomain,
-		Domain: &PlannedDomainChange{
-			From:      was,
-			To:        domain,
-			Resolved:  resolved,
-			Nodes:     nodes,
-			Unchanged: domain == was,
-		},
-		Warnings: warnings,
-		exec: &planExec{
-			dir:            d.Path,
-			operation:      OpDomain,
-			shortcut:       true,
-			desired:        desired,
-			beforeCluster:  d.Cluster,
-			cpState:        cp,
-			hasCPState:     true,
-			driftPolicy:    driftPolicy{allowDomain: true},
-			commitMsg:      commitMsg,
-			applyStepKind:  StepConnect,
-			applyStepLabel: "Connecting to " + d.Cluster.Ref,
-			domainWas:      was,
-		},
-	}, nil
-}
-
-func (r *Reconciler) prepareStorageShortcut(ctx context.Context, dir string, tell func(Event)) (*clusterdir.Dir, clusterdir.State, bool, error) {
-	d, err := clusterdir.Open(dir)
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	if _, err := r.checkGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	hasRemote, err := r.deps.Operations.HasRemote(ctx, d.Path)
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	if hasRemote {
-		emit(tell, Event{Kind: EventStepStart, Step: StepUpdateRepo, Label: "Updating " + d.Cluster.Ref})
-		if err := r.deps.Operations.Sync(ctx, d.Path); err != nil {
-			emit(tell, Event{Kind: EventStepFail, Step: StepUpdateRepo, Err: err})
-			return nil, clusterdir.State{}, false, err
-		}
-		emit(tell, Event{Kind: EventStepDone, Step: StepUpdateRepo})
-		if d, err = clusterdir.Open(d.Path); err != nil {
-			return nil, clusterdir.State{}, false, err
-		}
-		if _, err := r.checkGitTree(ctx, d.Path, d.Cluster.Ref, false); err != nil {
-			return nil, clusterdir.State{}, false, err
-		}
-	}
-	if err := r.checkExpectedRef(ctx, d.Path, d.Cluster); err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	state, hasState, err := d.State()
-	if err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	if err := checkClusterVsStateDrift(d.Cluster, state, hasState); err != nil {
-		return nil, clusterdir.State{}, false, err
-	}
-	return d, state, hasState, nil
-}
-
-func mergeOptionOverrides(specs []model.StorageOptionSpec, existing, overrides map[string]string, isSet map[string]bool) (map[string]string, error) {
-	out := map[string]string{}
-	for _, opt := range specs {
-		flagName := strings.ReplaceAll(opt.Name, "_", "-")
-		val := existing[opt.Name]
-		if isSet[opt.Name] {
-			raw := overrides[opt.Name]
-			if raw == "" {
-				if opt.Required {
-					return nil, fmt.Errorf("--%s is required and cannot be empty", flagName)
-				}
-				val = ""
-			} else if opt.Kind == model.StorageOptionPEM {
-				parsed, err := clusterdir.ParseACMECA(raw)
-				if err != nil {
-					return nil, fmt.Errorf("--%s: %w", flagName, err)
-				}
-				val = parsed
-			} else {
-				if err := opt.ValidateValue(raw); err != nil {
-					return nil, fmt.Errorf("--%s: %w", flagName, err)
-				}
-				val = raw
-			}
-		} else {
-			val = normalizePEMValue(opt, val)
-		}
-		if val != "" {
-			out[opt.Name] = val
-		}
-	}
-	return out, nil
-}
-
-func (r *Reconciler) planStorageSet(ctx context.Context, dir string, change StorageSet, tell func(Event)) (*Plan, error) {
-	if change.BackendSet {
-		if change.Backend == "" {
-			return nil, errors.New("--backend is empty")
-		}
-		if change.Backend == "local" {
-			return nil, errors.New(`--backend: "local" is reserved for built-in local storage`)
-		}
-		if err := clusterdir.CheckName(change.Backend); err != nil {
-			return nil, fmt.Errorf("--backend: %w", err)
-		}
-	}
-
-	d, state, hasState, err := r.prepareStorageShortcut(ctx, dir, tell)
-	if err != nil {
-		return nil, err
-	}
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-
-	checkOrch, err := r.deps.Orchestrator(nil, OrchestratorSpec{Engine: d.Cluster.Engine})
-	if err != nil {
-		return nil, err
-	}
-	sp, ok := storageProviderSpecByName(checkOrch.Capabilities().StorageProviders, change.Provider)
-	if !ok || sp.BuiltIn {
-		return nil, fmt.Errorf("storage provider %q isn't supported by this cluster engine", change.Provider)
-	}
-
-	existing, hasExisting := d.Cluster.Storage.Providers[sp.Name]
-	providerOnlyUpdate := hasExisting && len(existing.Backends) > 0 && !change.BackendSet
-
-	if change.BackendSet {
-		if owner, ok := d.Cluster.Storage.BackendProvider(change.Backend); ok && owner != sp.Name {
-			return nil, fmt.Errorf("storage backend %q is already configured under provider %s", change.Backend, owner)
-		}
-	}
-
-	if providerOnlyUpdate {
-		for _, opt := range sp.BackendOptions {
-			if change.BackendOptionsSet[opt.Name] {
-				return nil, fmt.Errorf("--%s is a backend option and provider %s has explicit backends (%s); pass --backend <name>",
-					strings.ReplaceAll(opt.Name, "_", "-"), sp.Name, strings.Join(existing.BackendNames(sp.Name), ", "))
-			}
-		}
-		if change.MakeDefault && len(existing.Backends) > 1 {
-			return nil, fmt.Errorf("--default needs --backend <name> when provider %s has multiple backends (%s)",
-				sp.Name, strings.Join(existing.BackendNames(sp.Name), ", "))
-		}
-	}
-
-	targetBackend := sp.Name
-	switch {
-	case change.BackendSet:
-		targetBackend = change.Backend
-	case providerOnlyUpdate && len(existing.Backends) == 1:
-		targetBackend = existing.BackendNames(sp.Name)[0]
-	}
-
-	existingProvOpts := rawProviderOptions(existing, sp)
-	provOpts, err := mergeOptionOverrides(sp.ProviderOptions, existingProvOpts, change.ProviderOptions, change.ProviderOptionsSet)
-	if err != nil {
-		return nil, err
-	}
-	provEff := sp.EffectiveProviderOptions(provOpts)
-	for _, opt := range sp.ProviderOptions {
-		if opt.Required && provEff[opt.Name] == "" {
-			return nil, fmt.Errorf("--%s is required", strings.ReplaceAll(opt.Name, "_", "-"))
-		}
-		if opt.RequiresOption != "" && provEff[opt.Name] != "" && provEff[opt.RequiresOption] == "" {
-			return nil, fmt.Errorf("--%s requires --%s", strings.ReplaceAll(opt.Name, "_", "-"), strings.ReplaceAll(opt.RequiresOption, "_", "-"))
-		}
-	}
-
-	var backOpts map[string]string
-	if !providerOnlyUpdate {
-		var existingBackOpts map[string]string
-		if hasExisting {
-			if len(existing.Backends) > 0 {
-				existingBackOpts = rawBackendOptions(existing, targetBackend, sp)
-			} else if targetBackend == sp.Name {
-				existingBackOpts = rawBackendOptions(existing, sp.Name, sp)
-			}
-		}
-		backOpts, err = mergeOptionOverrides(sp.BackendOptions, existingBackOpts, change.BackendOptions, change.BackendOptionsSet)
-		if err != nil {
-			return nil, err
-		}
-		backEff := sp.EffectiveBackendOptions(backOpts)
-		for _, opt := range sp.BackendOptions {
-			if opt.Required && backEff[opt.Name] == "" {
-				return nil, fmt.Errorf("--%s is required", strings.ReplaceAll(opt.Name, "_", "-"))
-			}
-			if opt.RequiresOption != "" && backEff[opt.Name] != "" && backEff[opt.RequiresOption] == "" && provEff[opt.RequiresOption] == "" {
-				return nil, fmt.Errorf("--%s requires --%s", strings.ReplaceAll(opt.Name, "_", "-"), strings.ReplaceAll(opt.RequiresOption, "_", "-"))
-			}
-		}
-	}
-
-	credKeys := make(map[string]string, len(sp.Credentials))
-	for _, cred := range sp.Credentials {
-		secretKey := cred.DefaultSecretKey
-		if hasExisting {
-			if existingKey, ok := singleSecretRef(existing.Values[cred.Name]); ok {
-				secretKey = existingKey
-			}
-		}
-		ci := change.Credentials[cred.Name]
-		if ci.ExplicitKey {
-			secretKey = ci.SecretKey
-			if err := model.CheckEnvName(secretKey); err != nil {
-				return nil, fmt.Errorf("--%s-secret: %w", strings.ReplaceAll(cred.Name, "_", "-"), err)
-			}
-		}
-		credKeys[cred.Name] = secretKey
-	}
-
-	wantValues := map[string]string{}
-	for _, opt := range sp.ProviderOptions {
-		if v := provOpts[opt.Name]; v != "" && v != opt.Default {
-			wantValues[opt.Name] = v
-		}
-	}
-	for _, cred := range sp.Credentials {
-		ci := change.Credentials[cred.Name]
-		if cred.Required || existing.Values[cred.Name] != "" || ci.ExplicitKey || ci.FromStdin || ci.Provided {
-			wantValues[cred.Name] = "${secrets." + credKeys[cred.Name] + "}"
-		}
-	}
-
-	wantProv := clusterdir.StorageProviderConfig{
-		Version: existing.Version,
-		Values:  wantValues,
-	}
-	trimmedBackOpts := map[string]string{}
-	if !providerOnlyUpdate {
-		for _, opt := range sp.BackendOptions {
-			if v := backOpts[opt.Name]; v != "" && v != opt.Default {
-				trimmedBackOpts[opt.Name] = v
-			}
-		}
-	}
-	switch {
-	case !hasExisting && !change.BackendSet:
-		for k, v := range trimmedBackOpts {
-			wantProv.Values[k] = v
-		}
-	case !hasExisting && change.BackendSet:
-		wantProv.Backends = map[string]map[string]string{targetBackend: trimmedBackOpts}
-	case hasExisting && len(existing.Backends) == 0 && !change.BackendSet:
-		for k, v := range trimmedBackOpts {
-			wantProv.Values[k] = v
-		}
-	case hasExisting && len(existing.Backends) == 0 && change.BackendSet && targetBackend == sp.Name:
-		for k, v := range trimmedBackOpts {
-			wantProv.Values[k] = v
-		}
-	case hasExisting && len(existing.Backends) == 0 && change.BackendSet && targetBackend != sp.Name:
-		origBack := map[string]string{}
-		for _, opt := range sp.BackendOptions {
-			if v := normalizePEMValue(opt, existing.Values[opt.Name]); v != "" && v != opt.Default {
-				origBack[opt.Name] = v
-			}
-		}
-		wantProv.Backends = map[string]map[string]string{
-			sp.Name:       origBack,
-			targetBackend: trimmedBackOpts,
-		}
-	case hasExisting && len(existing.Backends) > 0:
-		wantProv.Backends = make(map[string]map[string]string, len(existing.Backends)+1)
-		for bn, opts := range existing.Backends {
-			wantProv.Backends[bn] = maps.Clone(opts)
-		}
-		if !providerOnlyUpdate {
-			wantProv.Backends[targetBackend] = trimmedBackOpts
-		}
-	}
-
-	wantStorage := d.Cluster.Storage.Clone()
-	if wantStorage.Providers == nil {
-		wantStorage.Providers = map[string]clusterdir.StorageProviderConfig{}
-	}
-	wantStorage.Providers[sp.Name] = wantProv
-	if change.MakeDefault {
-		wantStorage.Default = targetBackend
-	}
-
-	emit(tell, Event{Kind: EventStepStart, Step: StepConnect, Label: "Connecting to " + d.Cluster.Ref})
-	cpPlanConn, err := r.dialNode(ctx, cp)
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	orchPlan, err := r.deps.Orchestrator(cpPlanConn, OrchestratorSpec{
-		Engine:             d.Cluster.Engine,
-		CertManagerVersion: d.Cluster.Components.CertManager,
-		ACME:               d.Cluster.ACME,
-		ControlPlane:       cp.PrivateAddress,
-	})
-	if err != nil {
-		cpPlanConn.Close()
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	liveSpecs := orchPlan.Capabilities().StorageProviders
-	if err := checkStorageCapabilities(liveSpecs, wantStorage); err != nil {
-		cpPlanConn.Close()
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	liveState, err := orchPlan.ClusterState(ctx)
-	cpPlanConn.Close()
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		return nil, fmt.Errorf("reading cluster state: %w", err)
-	}
-	policy := driftPolicy{excludeStorageProvider: sp.Name}
-	if err := checkLiveDrift(d.Cluster, state, hasState, liveState, liveSpecs, policy); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
-
-	wantCluster := d.Cluster
-	wantCluster.Storage = wantStorage
-	wantVersions, err := ResolveVersions(r.deps.Build, wantCluster, state, hasState)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkResolvedStorageVersions(wantStorage, wantVersions.Storage, liveSpecs); err != nil {
-		return nil, err
-	}
-
-	var snap SecretSnapshot
-	var existingStore UnlockedSecretStore
-	var secretCreator SecretStoreCreator
-	if r.deps.Secrets != nil {
-		snap, err = r.deps.Secrets.Snapshot(d.Path, d.Cluster.Ref)
-		if err != nil {
-			return nil, err
-		}
-		if snap.Exists && wantStorage.HasSecrets() {
-			existingStore, err = r.deps.Secrets.Unlock(d.Path, d.Cluster.Ref)
-			if err != nil {
-				return nil, fmt.Errorf("unlocking %s: %w", snap.RelPath, err)
-			}
-		}
-	}
-
-	resolvedCreds := map[string]string{}
-	credRefs := map[string]string{}
-	toWrite := map[string]string{}
-	var refKeys []string
-
-	for _, cred := range sp.Credentials {
-		secretKey := credKeys[cred.Name]
-		var existingVal string
-		hasInStore := false
-		if existingStore != nil {
-			v, found, gerr := existingStore.Get(secretKey)
-			if gerr != nil {
-				return nil, fmt.Errorf("reading secret %q from %s: %w", secretKey, snap.RelPath, gerr)
-			}
-			if found && v != "" {
-				existingVal = v
-				hasInStore = true
-			}
-		}
-		ci := change.Credentials[cred.Name]
-		var val string
-		var keepExisting bool
-		switch {
-		case ci.Provided:
-			val = ci.Value
-		case change.ResolveCredential != nil:
-			val, keepExisting, err = change.ResolveCredential(ctx, CredentialQuery{
-				Provider:    sp.Name,
-				Spec:        cred,
-				SecretKey:   secretKey,
-				ExplicitKey: ci.ExplicitKey,
-				FromStdin:   ci.FromStdin,
-				HasExisting: hasInStore,
-				StoreRel:    snap.RelPath,
-				ClusterRef:  d.Cluster.Ref,
-			})
-			if err != nil {
-				return nil, err
-			}
-		case hasInStore:
-			keepExisting = true
-		case ci.ExplicitKey:
-			return nil, fmt.Errorf("secret %q not found in %s; set it with mooctl -c %s secret set cluster %s", secretKey, snap.RelPath, d.Cluster.Ref, secretKey)
-		case cred.Required:
-			return nil, fmt.Errorf("storage: providers: %s: %s: required credential not provided", sp.Name, cred.Name)
-		}
-
-		if keepExisting || (hasInStore && val == existingVal) {
-			val = existingVal
-		} else if val != "" {
-			toWrite[secretKey] = val
-		}
-		if val == "" && cred.Required {
-			return nil, fmt.Errorf("storage: providers: %s: %s: required credential cannot be empty", sp.Name, cred.Name)
-		}
-		if val != "" {
-			resolvedCreds[cred.Name] = val
-			credRefs[cred.Name] = "${secrets." + secretKey + "}"
-			wantProv.Values[cred.Name] = "${secrets." + secretKey + "}"
-			if !slices.Contains(refKeys, secretKey) {
-				refKeys = append(refKeys, secretKey)
-			}
-		} else {
-			delete(wantProv.Values, cred.Name)
-		}
-	}
-
-	if len(toWrite) > 0 {
-		if r.deps.Secrets == nil {
-			return nil, errors.New("secret store adapter is required to save storage credentials")
-		}
-		if !snap.Exists {
-			secretCreator, err = r.deps.Secrets.PrepareCreate(d.Path, d.Cluster.Ref)
-			if err != nil {
-				return nil, err
-			}
-		} else if existingStore == nil {
-			snap, err = r.deps.Secrets.Snapshot(d.Path, d.Cluster.Ref)
-			if err != nil {
-				return nil, err
-			}
-			existingStore, err = r.deps.Secrets.Unlock(d.Path, d.Cluster.Ref)
-			if err != nil {
-				return nil, fmt.Errorf("unlocking %s: %w", snap.RelPath, err)
-			}
-		}
-	}
-
-	wantStorage.Providers[sp.Name] = wantProv
-	needSecretStore := len(toWrite) > 0 || wantStorage.HasSecrets()
-
-	desiredCfg, err := buildDesiredStorageConfig(
-		d.Cluster.Ref, wantStorage, wantVersions.Storage, liveSpecs,
-		existingStore, snap.RelPath,
-		map[string]map[string]string{sp.Name: resolvedCreds},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	storagePlan, err := buildStoragePlan(wantStorage, desiredCfg, liveSpecs, d.Cluster.Storage.EffectiveDefault(), liveState, true)
-	if err != nil {
-		return nil, err
-	}
-	wantVer := ""
-	if sp.Versioned {
-		wantVer = wantVersions.Storage[sp.Name]
-	}
-	needsStateCheckpoint := sp.Versioned && wantVer != "" && state.Storage[sp.Name] != wantVer
-
-	execData := &planExec{
-		dir:                    d.Path,
-		operation:              OpStorageSet,
-		shortcut:               true,
-		desired:                wantCluster,
-		beforeCluster:          d.Cluster,
-		cpState:                cp,
-		hasCPState:             true,
-		hasPlannedState:        hasState,
-		plannedStateEngine:     state.Engine,
-		plannedStateComponents: state.Components,
-		plannedStateStorage:    maps.Clone(state.Storage),
-		driftPolicy:            policy,
-		commitMsg:              storageSetCommitMsg(sp.Name, targetBackend, change.BackendSet),
-		applyStepKind:          StepCheck,
-		applyStepLabel:         "Checking " + d.Cluster.Ref,
-		secretSnapshot:         snap,
-		checkSecretSnapshot:    needSecretStore,
-		secretWrites:           toWrite,
-		unlockedStore:          existingStore,
-		secretCreator:          secretCreator,
-		storageSet: &storageSetExec{
-			provider:           sp.Name,
-			targetBackend:      targetBackend,
-			backendSet:         change.BackendSet,
-			hasExisting:        hasExisting,
-			existing:           existing,
-			providerOnlyUpdate: providerOnlyUpdate,
-			makeDefault:        change.MakeDefault,
-			provOpts:           provOpts,
-			backOpts:           backOpts,
-			credRefs:           credRefs,
-			wantVer:            wantVer,
-			desiredCfg:         desiredCfg,
-		},
-	}
-
-	if storagePlan == nil && d.Cluster.Storage.Equal(wantStorage) && len(toWrite) == 0 && !needsStateCheckpoint {
-		return &Plan{
-			Ref:       d.Cluster.Ref,
-			Engine:    d.Cluster.Engine,
-			Versions:  wantVersions,
-			CPName:    cp.Name,
-			Operation: OpStorageSet,
-			exec:      execData,
-		}, nil
-	}
-
-	if storagePlan == nil {
-		var refDiffs []StorageOptionDiff
-		for _, cred := range sp.Credentials {
-			if credRefs[cred.Name] != existing.Values[cred.Name] {
-				refDiffs = append(refDiffs, StorageOptionDiff{
-					Name: cred.Name,
-					From: existing.Values[cred.Name],
-					To:   credRefs[cred.Name],
-				})
-			}
-		}
-		pp := PlannedStorageProvider{
-			Name:              sp.Name,
-			Kind:              StorageChangeUpdate,
-			SecretRefChanges:  refDiffs,
-			ConfigUpdatedOnly: len(refDiffs) == 0,
-		}
-		storagePlan = &PlannedStorageChange{
-			Providers:      []PlannedStorageProvider{pp},
-			Config:         desiredCfg,
-			NeedsReconcile: false,
-		}
-	}
-	if len(refKeys) > 0 {
-		storagePlan.SecretStoreRel = snap.RelPath
-		storagePlan.SecretKeys = refKeys
-		storagePlan.WillCreateStore = !snap.Exists && len(toWrite) > 0
-	}
-
-	return &Plan{
-		Ref:       d.Cluster.Ref,
-		Engine:    d.Cluster.Engine,
-		Versions:  wantVersions,
-		CPName:    cp.Name,
-		Operation: OpStorageSet,
-		Storage:   storagePlan,
-		exec:      execData,
-	}, nil
-}
-
-func storageSetCommitMsg(provider, targetBackend string, backendSet bool) string {
-	msg := "cluster storage set " + provider
-	if backendSet {
-		msg += " " + targetBackend
-	}
-	return msg
-}
-
-func (r *Reconciler) planStorageDefault(ctx context.Context, dir string, change StorageDefault, tell func(Event)) (*Plan, error) {
-	backend := change.Backend
-	d, state, hasState, err := r.prepareStorageShortcut(ctx, dir, tell)
-	if err != nil {
-		return nil, err
-	}
-	if backend != "local" {
-		if _, ok := d.Cluster.Storage.BackendProvider(backend); !ok {
-			specs := r.storageSpecs(nil, d.Cluster)
-			if sp, found := storageProviderSpecByName(specs, backend); found && !sp.BuiltIn {
-				return nil, fmt.Errorf("storage backend %s is not configured on %s; run mooctl -c %s cluster storage set %s first", backend, d.Cluster.Ref, d.Cluster.Ref, backend)
-			}
-			return nil, fmt.Errorf("unknown storage backend %q (enabled: %s)", backend, strings.Join(d.Cluster.Storage.EnabledBackends(), ", "))
-		}
-	}
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-
-	emit(tell, Event{Kind: EventStepStart, Step: StepConnect, Label: "Connecting to " + d.Cluster.Ref})
-	cpPlanConn, err := r.dialNode(ctx, cp)
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	orchPlan, err := r.deps.Orchestrator(cpPlanConn, OrchestratorSpec{
-		Engine:             d.Cluster.Engine,
-		CertManagerVersion: d.Cluster.Components.CertManager,
-		ACME:               d.Cluster.ACME,
-		ControlPlane:       cp.PrivateAddress,
-	})
-	if err != nil {
-		cpPlanConn.Close()
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	wantStorage := d.Cluster.Storage
-	wantStorage.Default = backend
-	specs := orchPlan.Capabilities().StorageProviders
-	if err := checkStorageCapabilities(specs, wantStorage); err != nil {
-		cpPlanConn.Close()
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	liveState, err := orchPlan.ClusterState(ctx)
-	cpPlanConn.Close()
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		return nil, fmt.Errorf("reading cluster state: %w", err)
-	}
-	policy := driftPolicy{allowStorageNotReady: backend == "local"}
-	if err := checkLiveDrift(d.Cluster, state, hasState, liveState, specs, policy); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
-
-	desired := d.Cluster
-	desired.Storage = wantStorage
-	execData := &planExec{
-		dir:                    d.Path,
-		operation:              OpStorageDefault,
-		shortcut:               true,
-		desired:                desired,
-		beforeCluster:          d.Cluster,
-		cpState:                cp,
-		hasCPState:             true,
-		hasPlannedState:        hasState,
-		plannedStateEngine:     state.Engine,
-		plannedStateComponents: state.Components,
-		plannedStateStorage:    maps.Clone(state.Storage),
-		driftPolicy:            policy,
-		commitMsg:              "cluster storage default " + backend,
-		applyStepKind:          StepCheck,
-		applyStepLabel:         "Checking " + d.Cluster.Ref,
-		storageDefault:         backend,
-	}
-
-	if d.Cluster.Storage.EffectiveDefault() == backend {
-		return &Plan{
-			Ref:       d.Cluster.Ref,
-			Engine:    d.Cluster.Engine,
-			CPName:    cp.Name,
-			Operation: OpStorageDefault,
-			exec:      execData,
-		}, nil
-	}
-
-	return &Plan{
-		Ref:       d.Cluster.Ref,
-		Engine:    d.Cluster.Engine,
-		CPName:    cp.Name,
-		Operation: OpStorageDefault,
-		Storage: &PlannedStorageChange{
-			DefaultFrom: d.Cluster.Storage.EffectiveDefault(),
-			DefaultTo:   backend,
-		},
-		exec: execData,
-	}, nil
-}
-
-func (r *Reconciler) planStorageRemove(ctx context.Context, dir string, change StorageRemove, tell func(Event)) (*Plan, error) {
-	name := change.Name
-	if name == "local" {
-		return nil, errors.New("the local storage backend cannot be removed")
-	}
-
-	d, state, hasState, err := r.prepareStorageShortcut(ctx, dir, tell)
-	if err != nil {
-		return nil, err
-	}
-
-	_, isProvider := d.Cluster.Storage.Providers[name]
-	ownerProv, isBackend := d.Cluster.Storage.BackendProvider(name)
-
-	removeSingleBackend := false
-	targetProv := ""
-	switch {
-	case change.ForceProvider:
-		if !isProvider {
-			if isBackend {
-				return nil, fmt.Errorf("%q is a storage backend of provider %s, not a storage provider; omit --provider to remove the backend or pass %s", name, ownerProv, ownerProv)
-			}
-			return nil, fmt.Errorf("cluster %s has no %s storage provider", d.Cluster.Ref, name)
-		}
-		targetProv = name
-	case isBackend:
-		pCfg := d.Cluster.Storage.Providers[ownerProv]
-		if len(pCfg.BackendNames(ownerProv)) > 1 {
-			removeSingleBackend = true
-		}
-		targetProv = ownerProv
-	case isProvider:
-		targetProv = name
-	default:
-		return nil, fmt.Errorf("cluster %s has no %s storage backend or provider", d.Cluster.Ref, name)
-	}
-
-	def := d.Cluster.Storage.EffectiveDefault()
-	if removeSingleBackend {
-		if def == name {
-			return nil, fmt.Errorf("cannot remove %s while it is the default storage backend; run mooctl -c %s cluster storage default local first", name, d.Cluster.Ref)
-		}
-	} else {
-		if defOwner, ok := d.Cluster.Storage.BackendProvider(def); ok && defOwner == targetProv {
-			if def == targetProv {
-				return nil, fmt.Errorf("cannot remove %s while it is the default storage backend; run mooctl -c %s cluster storage default local first", targetProv, d.Cluster.Ref)
-			}
-			return nil, fmt.Errorf("cannot remove %s while its backend %s is the default storage backend; run mooctl -c %s cluster storage default local first", targetProv, def, d.Cluster.Ref)
-		}
-	}
-
-	cp, ok, err := d.ControlPlane()
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("cluster %s has no nodes yet; add one with mooctl -c %s cluster node-add", d.Cluster.Ref, d.Cluster.Ref)
-	}
-
-	removedProvCfg := d.Cluster.Storage.Providers[targetProv]
-	wantStorage := d.Cluster.Storage.Clone()
-	if removeSingleBackend {
-		p := wantStorage.Providers[targetProv]
-		delete(p.Backends, name)
-		wantStorage.Providers[targetProv] = p
-	} else {
-		delete(wantStorage.Providers, targetProv)
-	}
-
-	emit(tell, Event{Kind: EventStepStart, Step: StepConnect, Label: "Connecting to " + d.Cluster.Ref})
-	cpPlanConn, err := r.dialNode(ctx, cp)
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	orchPlan, err := r.deps.Orchestrator(cpPlanConn, OrchestratorSpec{
-		Engine:             d.Cluster.Engine,
-		CertManagerVersion: d.Cluster.Components.CertManager,
-		ACME:               d.Cluster.ACME,
-		ControlPlane:       cp.PrivateAddress,
-	})
-	if err != nil {
-		cpPlanConn.Close()
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	liveSpecs := orchPlan.Capabilities().StorageProviders
-	liveState, err := orchPlan.ClusterState(ctx)
-	cpPlanConn.Close()
-	if err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
-		}
-		return nil, fmt.Errorf("reading cluster state: %w", err)
-	}
-	policy := driftPolicy{allowNotReadyProvider: targetProv}
-	if err := checkLiveDrift(d.Cluster, state, hasState, liveState, liveSpecs, policy); err != nil {
-		emit(tell, Event{Kind: EventStepFail, Step: StepConnect, Err: err})
-		return nil, err
-	}
-	emit(tell, Event{Kind: EventStepDone, Step: StepConnect})
-
-	if liveProv, ok := findStorageState(liveState.Storage, targetProv); ok {
-		if removeSingleBackend {
-			if lb, found := findStorageBackendState(liveProv, name); found {
-				if inUse := backendInUseRefs(lb); len(inUse) > 0 {
-					return nil, &StorageInUseError{Kind: "backend", Name: name, InUseBy: inUse}
-				}
-			}
-		} else if inUse := providerInUseRefs(liveProv); len(inUse) > 0 {
-			return nil, &StorageInUseError{Kind: "provider", Name: targetProv, InUseBy: inUse}
-		}
-	}
-
-	wantCluster := d.Cluster
-	wantCluster.Storage = wantStorage
-	wantVersions, err := ResolveVersions(r.deps.Build, wantCluster, state, hasState)
-	if err != nil {
-		return nil, err
-	}
-	desiredCfg, snap, err := resolveClusterStorageSecrets(r.deps.Secrets, d.Path, d.Cluster.Ref, wantStorage, wantVersions.Storage, liveSpecs)
-	if err != nil {
-		return nil, err
-	}
-
-	storagePlan, err := buildStoragePlan(wantStorage, desiredCfg, liveSpecs, d.Cluster.Storage.EffectiveDefault(), liveState, true)
-	if err != nil {
-		return nil, err
-	}
-	if storagePlan == nil {
-		var pp PlannedStorageProvider
-		if removeSingleBackend {
-			pp = PlannedStorageProvider{
-				Name: targetProv,
-				Kind: StorageChangeUpdate,
-				Backends: []PlannedStorageBackend{{
-					Name: name,
-					Kind: StorageChangeRemove,
-				}},
-			}
-		} else {
-			pp = PlannedStorageProvider{
-				Name: targetProv,
-				Kind: StorageChangeRemove,
-			}
-		}
-		storagePlan = &PlannedStorageChange{
-			Providers:      []PlannedStorageProvider{pp},
-			Config:         desiredCfg,
-			NeedsReconcile: false,
-		}
-	}
-
-	return &Plan{
-		Ref:       d.Cluster.Ref,
-		Engine:    d.Cluster.Engine,
-		Versions:  wantVersions,
-		CPName:    cp.Name,
-		Operation: OpStorageRemove,
-		Storage:   storagePlan,
-		exec: &planExec{
-			dir:                    d.Path,
-			operation:              OpStorageRemove,
-			shortcut:               true,
-			desired:                wantCluster,
-			beforeCluster:          d.Cluster,
-			cpState:                cp,
-			hasCPState:             true,
-			hasPlannedState:        hasState,
-			plannedStateEngine:     state.Engine,
-			plannedStateComponents: state.Components,
-			plannedStateStorage:    maps.Clone(state.Storage),
-			driftPolicy:            policy,
-			commitMsg:              "cluster storage remove " + name,
-			applyStepKind:          StepCheck,
-			applyStepLabel:         "Checking " + d.Cluster.Ref,
-			secretSnapshot:         snap,
-			checkSecretSnapshot:    snap.Path != "",
-			storageRemove: &storageRemoveExec{
-				name:                name,
-				targetProvider:      targetProv,
-				removeSingleBackend: removeSingleBackend,
-				forceProvider:       change.ForceProvider,
-				removedProvCfg:      removedProvCfg,
-				wantStorage:         wantStorage,
-			},
-		},
-	}, nil
-}
-
 func (r *Reconciler) storageSpecs(orch Orchestrator, c clusterdir.Cluster) []model.StorageProviderSpec {
 	if orch != nil {
 		return orch.Capabilities().StorageProviders
@@ -1958,7 +1196,7 @@ func (r *Reconciler) storageSpecs(orch Orchestrator, c clusterdir.Cluster) []mod
 	return check.Capabilities().StorageProviders
 }
 
-func (r *Reconciler) dialNode(ctx context.Context, n clusterdir.Node) (Host, error) {
+func (r *Reconciler) dialNode(ctx context.Context, n Node) (Host, error) {
 	h, _, err := r.deps.Hosts.Dial(ctx, n.Target, n.HostKey)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1969,7 +1207,7 @@ func (r *Reconciler) dialNode(ctx context.Context, n clusterdir.Node) (Host, err
 	return h, nil
 }
 
-func (r *Reconciler) canProceedWithoutCP(ctx context.Context, dir string, desired clusterdir.Cluster, state clusterdir.State, shortcut bool, _ string) bool {
+func (r *Reconciler) canProceedWithoutCP(ctx context.Context, dir string, desired clusterdir.Cluster, state State, shortcut bool, _ string) bool {
 	if shortcut {
 		return true
 	}
@@ -1981,47 +1219,47 @@ func (r *Reconciler) canProceedWithoutCP(ctx context.Context, dir string, desire
 			return false
 		}
 	}
-	stateByName := make(map[string]clusterdir.Node, len(state.Nodes))
+	stateByName := make(map[string]Node, len(state.Nodes))
 	for _, n := range state.Nodes {
 		stateByName[n.Name] = n
 	}
 	for name, decl := range desired.Nodes {
 		st, ok := stateByName[name]
-		if !ok || decl.Target != st.Target || decl.ControlPlane != st.ControlPlane {
+		if !ok || (decl.Target != "" && decl.Target != st.Target) || decl.ControlPlane != st.ControlPlane {
 			return false
 		}
 	}
 	return true
 }
 
-func notANode(ref string, nodes []clusterdir.Node, target string) error {
+func notANode(ref string, nodes []Node, target string) error {
 	for _, n := range nodes {
-		if n.Target == target {
+		if n.Target != "" && n.Target == target {
 			return fmt.Errorf("%s is node %s of %s already", target, n.Name, ref)
 		}
 	}
 	return nil
 }
 
-func freeName(nodes []clusterdir.Node, declared map[string]clusterdir.DeclaredNode, known []string) string {
+func freeName(nodes []Node, declared map[string]clusterdir.DeclaredNode, known []string) string {
 	for i := 1; ; i++ {
 		name := fmt.Sprintf("node%d", i)
 		_, isDeclared := declared[name]
-		if !isDeclared && !slices.Contains(known, name) && !slices.ContainsFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name }) {
+		if !isDeclared && !slices.Contains(known, name) && !slices.ContainsFunc(nodes, func(n Node) bool { return n.Name == name }) {
 			return name
 		}
 	}
 }
 
-func findNode(nodes []clusterdir.Node, name string) (clusterdir.Node, bool) {
-	i := slices.IndexFunc(nodes, func(n clusterdir.Node) bool { return n.Name == name })
+func findNode(nodes []Node, name string) (Node, bool) {
+	i := slices.IndexFunc(nodes, func(n Node) bool { return n.Name == name })
 	if i < 0 {
-		return clusterdir.Node{}, false
+		return Node{}, false
 	}
 	return nodes[i], true
 }
 
-func otherNodes(nodes []clusterdir.Node, known []string, name string) []string {
+func otherNodes(nodes []Node, known []string, name string) []string {
 	var others []string
 	for _, o := range nodes {
 		if o.Name != name {

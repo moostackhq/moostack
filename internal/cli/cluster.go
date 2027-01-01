@@ -41,11 +41,24 @@ func clusterCommand(env Env) *cli.Command {
 				Usage: "reconcile the cluster with its cluster file",
 				Flags: []cli.Flag{
 					yesFlag(),
+					&cli.StringFlag{Name: "file", Aliases: []string{"f"}, Usage: "path to cluster.yaml when applying directly against a server"},
 					&cli.BoolFlag{Name: "dry-run", Usage: "print the plan and exit without locking, prompting, or changing the cluster"},
 					&cli.BoolFlag{Name: "unreachable", Usage: "remove deleted nodes even if they, or the control plane, can't be reached"},
 					&cli.BoolFlag{Name: "lose-volumes", Usage: "remove deleted nodes even if they hold volumes, which go with them"},
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterApply(ctx, env, cmd) },
+			},
+			{
+				Name:  "export",
+				Usage: "export server-side cluster state as cluster.yaml",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:    "output",
+						Aliases: []string{"o"},
+						Usage:   "write the exported cluster.yaml to a file instead of stdout",
+					},
+				},
+				Action: func(ctx context.Context, cmd *cli.Command) error { return runClusterExport(ctx, env, cmd) },
 			},
 			{
 				Name:      "node-add",
@@ -68,16 +81,6 @@ func clusterCommand(env Env) *cli.Command {
 					yesFlag(),
 				},
 				Action: func(ctx context.Context, cmd *cli.Command) error { return nodeRemove(ctx, env, cmd) },
-			},
-			{
-				Name:      "domain",
-				Usage:     "give the cluster its domain, at which its console is served as console.<domain> and each route that asks at its default host, or print the domain",
-				ArgsUsage: "[domain]",
-				Flags: []cli.Flag{
-					&cli.BoolFlag{Name: "remove", Usage: "remove the cluster's domain, and with it the console's name and every default host"},
-					yesFlag(),
-				},
-				Action: func(ctx context.Context, cmd *cli.Command) error { return clusterDomain(ctx, env, cmd) },
 			},
 			storageCommand(env),
 			{
@@ -306,9 +309,6 @@ func clusterClone(ctx context.Context, env Env, cmd *cli.Command) error {
 		if got, _ := clusterdir.ParseRef(d.Cluster.Ref); got != ref {
 			err = fmt.Errorf("it is the cluster directory of %s, not of %s", d.Cluster.Ref, ref)
 		}
-	}
-	if err == nil {
-		_, _, err = d.State()
 	}
 	if err != nil {
 		os.RemoveAll(dir)

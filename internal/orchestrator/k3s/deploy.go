@@ -5,12 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -46,7 +48,13 @@ func (b *Backend) CheckOnCluster(ctx context.Context, app model.App) error {
 	if err := a.checkHosts(ctx, app); err != nil {
 		return causeIfEnded(ctx, err)
 	}
-	_, err = a.plan(ctx, app, space, own, b.storageDrivers())
+	drivers := b.storageDrivers()
+	_, err = a.plan(ctx, app, space, own, drivers)
+	if apierrors.IsForbidden(err) {
+		if ensureErr := a.ensureAppAccess(ctx, app, space); ensureErr == nil {
+			_, err = a.plan(ctx, app, space, own, drivers)
+		}
+	}
 	return causeIfEnded(ctx, err)
 }
 
@@ -56,6 +64,42 @@ type plan struct {
 	fresh             bool
 	resolvedSizes     map[string]string
 	offlineResizeVols []offlineResizeTarget
+}
+
+func (a *api) ensureAppAccess(ctx context.Context, app model.App, space *unstructured.Unstructured) error {
+	rec := a.objects()
+	live, err := rec.live(ctx, space)
+	if err != nil || live == nil {
+		return err
+	}
+	if err := anothers(app, live); err != nil {
+		return err
+	}
+	ns := namespace(app)
+	rb, err := a.client.RbacV1().RoleBindings(ns).Get(ctx, serverAppRoleBindingName, metav1.GetOptions{})
+	needsRepair := apierrors.IsNotFound(err)
+	if err != nil && !needsRepair {
+		if apierrors.IsForbidden(err) {
+			return nil
+		}
+		return fmt.Errorf("checking server app role binding: %w", err)
+	}
+	if err == nil && rb.DeletionTimestamp == nil &&
+		(rb.RoleRef.Kind != "ClusterRole" ||
+			rb.RoleRef.Name != appManagerClusterRoleName ||
+			len(rb.Subjects) != 1 ||
+			rb.Subjects[0].Kind != "ServiceAccount" ||
+			rb.Subjects[0].Namespace != systemNamespace ||
+			rb.Subjects[0].Name != consoleName) {
+		needsRepair = true
+	}
+	if needsRepair {
+		if err := rec.putApp(ctx, app.Ref(), serverAppRoleBinding(app.Ref())); err != nil {
+			return fmt.Errorf("ensuring server app role binding: %w", err)
+		}
+		return a.waitSelfAppAccessReady(ctx, ns)
+	}
+	return nil
 }
 
 func (a *api) plan(ctx context.Context, app model.App, space *unstructured.Unstructured, own []*unstructured.Unstructured, drivers []storageDriver) (plan, error) {
@@ -193,7 +237,7 @@ func (a *api) checkClusterVolumes(ctx context.Context, app model.App, namespaceE
 				return nil, nil, &model.ValidationError{
 					Field:   model.FieldVolumeStorage,
 					Target:  v.name,
-					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; enable it with mooctl cluster storage set %s", v.storage, v.storage),
+					Message: fmt.Sprintf("storage backend %q is not enabled on this cluster; configure it in cluster.yaml and run mooctl cluster apply, or enable it in the Console", v.storage),
 				}
 			}
 			return nil, nil, &model.ValidationError{
@@ -450,7 +494,7 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 			return causeIfEnded(ctx, err)
 		}
 	}
-	nodeIPs, err := a.nodeAddresses(ctx, model.Node{}, "")
+	nodeIPs, err := a.nodeAddressesWithPending(ctx, b.effectivePendingNodes(ctx, model.Node{}, ""), "")
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
@@ -460,6 +504,12 @@ func (b *Backend) deploy(ctx context.Context, app model.App, tell func(orchestra
 	}
 	drivers := b.storageDrivers()
 	p, err := a.plan(ctx, app, space, own, drivers)
+	if apierrors.IsForbidden(err) {
+		if ensureErr := a.ensureAppAccess(ctx, app, space); ensureErr != nil {
+			return causeIfEnded(ctx, ensureErr)
+		}
+		p, err = a.plan(ctx, app, space, own, drivers)
+	}
 	if err != nil {
 		return causeIfEnded(ctx, err)
 	}
@@ -492,7 +542,14 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 		}
 		_, err = r.Create(ctx, space, metav1.CreateOptions{FieldManager: fieldManager})
 		if apierrors.IsAlreadyExists(err) {
-			if p, err = a.plan(ctx, app, space, own, drivers); err != nil {
+			p, err = a.plan(ctx, app, space, own, drivers)
+			if apierrors.IsForbidden(err) {
+				if ensureErr := a.ensureAppAccess(ctx, app, space); ensureErr != nil {
+					return causeIfEnded(ctx, ensureErr)
+				}
+				p, err = a.plan(ctx, app, space, own, drivers)
+			}
+			if err != nil {
 				return causeIfEnded(ctx, err)
 			}
 		} else if err != nil {
@@ -502,6 +559,15 @@ func (a *api) deployPlanned(ctx context.Context, app model.App, space *unstructu
 	applyResolvedVolumeSizes(own, p.resolvedSizes)
 	if err := rec.put(ctx, space, putOptions{check: func(live *unstructured.Unstructured) error { return anothers(app, live) }}); err != nil {
 		return causeIfEnded(ctx, err)
+	}
+	appRB := serverAppRoleBinding(app.Ref())
+	if err := rec.putApp(ctx, app.Ref(), appRB); err != nil {
+		return causeIfEnded(ctx, fmt.Errorf("applying %s's objects: %w", app.Name, err))
+	}
+	if p.fresh || !hasEntry(p.before, objectEntryOf(appRB)) {
+		if err := a.waitSelfAppAccessReady(ctx, namespace(app)); err != nil {
+			return causeIfEnded(ctx, err)
+		}
 	}
 	phases, err := a.preparePhases(ctx, app, own, p.fresh, p.before)
 	if err != nil {
@@ -619,8 +685,60 @@ func (a *api) commitPhase2(ctx context.Context, app model.App, p plan, phases de
 	dh := defaultHostsJSON(app)
 	return rec.writeAppRecord(ctx, ref, finalEntries, recordSnapshot{
 		defaultHosts: dh,
+		deployID:     orchestrator.DeployID(ctx),
 		hasLabel:     dh != "",
 	})
+}
+
+const rbacPropagationTimeout = 5 * time.Second
+
+func isTransientRBACCheckError(err error) bool {
+	return apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsServerTimeout(err) ||
+		apierrors.IsTimeout(err) ||
+		apierrors.IsInternalError(err) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (a *api) waitSelfAppAccessReady(ctx context.Context, ns string) error {
+	checks := []authorizationv1.ResourceAttributes{
+		{Namespace: ns, Verb: "create", Resource: "secrets"},
+		{Namespace: ns, Verb: "create", Resource: "configmaps"},
+	}
+	var lastErr error
+	err := poll(ctx, rbacPropagationTimeout, 50*time.Millisecond, func(ctx context.Context) (bool, error) {
+		for i := range checks {
+			sar, err := a.client.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authorizationv1.SelfSubjectAccessReview{
+				Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+					ResourceAttributes: &checks[i],
+				},
+			}, metav1.CreateOptions{})
+			if apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err) {
+				return true, nil
+			}
+			if err != nil {
+				if isTransientRBACCheckError(err) {
+					lastErr = err
+					return false, nil
+				}
+				return false, fmt.Errorf("verifying app namespace RBAC propagation in %s: %w", ns, err)
+			}
+			lastErr = nil
+			if !sar.Status.Allowed {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if errors.Is(err, errNotInTime) {
+		if lastErr != nil {
+			return fmt.Errorf("RBAC permissions for namespace %s did not propagate in time: %w", ns, lastErr)
+		}
+		return fmt.Errorf("RBAC permissions for namespace %s did not propagate in time", ns)
+	}
+	return err
 }
 
 func (a *api) waitRollout(ctx context.Context, app model.App, t *items) error {

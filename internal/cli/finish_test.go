@@ -15,7 +15,7 @@ func TestCtrlCDuringFinishLetsThePushEnd(t *testing.T) {
 	os.WriteFile(hook, []byte("#!/bin/sh\nsleep 3\n"), 0o755)
 	env, stderr := testEnv()
 	host := &fakeHost{}
-	op, opCtx, err := begin(t.Context(), env, dir, host, true)
+	op, opCtx, err := begin(t.Context(), env, dir, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +32,7 @@ func TestCtrlCDuringFinishLetsThePushEnd(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond)
 		syscall.Kill(-os.Getpid(), syscall.SIGINT)
 	}()
-	if err := op.finish(opCtx, "node-add node1", host); err != nil {
+	if _, _, err := op.finishFilesResult(opCtx, "node-add node1", "node1.yml"); err != nil {
 		t.Logf("finish = %v", err)
 	}
 	head := git(t, dir, "rev-parse", "HEAD")
@@ -46,7 +46,7 @@ func TestFinishWaitsForAnotherGitCommand(t *testing.T) {
 	dir, _, _ := clusterRepos(t)
 	env, _ := testEnv()
 	host := &fakeHost{}
-	op, opCtx, err := begin(t.Context(), env, dir, host, true)
+	op, opCtx, err := begin(t.Context(), env, dir, host)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,10 +58,11 @@ func TestFinishWaitsForAnotherGitCommand(t *testing.T) {
 		time.Sleep(time.Second)
 		os.Remove(lock)
 	}()
-	if err := op.finish(opCtx, "node-add node1", host); err != nil {
+	commitID, _, err := op.finishFilesResult(opCtx, "node-add node1", "node1.yml")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(host.recorded) != 1 {
-		t.Error("a busy index left the change unrecorded")
+	if commitID == "" {
+		t.Error("a busy index left the change uncommitted")
 	}
 }

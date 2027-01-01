@@ -461,7 +461,13 @@ func (d *Dir) SetDeclaredNode(name string, n DeclaredNode) error {
 			entry := resolveEditableMap(nodesMap.Content[idx], nodesMap.Content[idx+1])
 			nodesMap.Content[idx+1] = entry
 			merged := hasMergeKey(entry)
-			setScalarInMap(entry, "target", stringNode(n.Target), false)
+			if n.Target != "" {
+				setScalarInMap(entry, "target", stringNode(n.Target), false)
+			} else if merged {
+				setScalarInMap(entry, "target", scalarNode("!!null", "null", 0), false)
+			} else {
+				deleteMapKey(doc, entry, "target")
+			}
 			if n.ControlPlane {
 				setScalarInMap(entry, "control_plane", boolNode(true), false)
 			} else if merged {

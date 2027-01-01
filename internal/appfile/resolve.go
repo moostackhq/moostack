@@ -36,6 +36,7 @@ const (
 type token struct {
 	kind  tokenKind
 	value string
+	name  string
 }
 
 type template []token
@@ -76,7 +77,7 @@ func (t template) evalOffline(placeholderDefaultHost bool) string {
 func (t template) eval(appName, domain string, secrets map[string]string, fieldPath string) (string, bool, error) {
 	if domain == "" {
 		if route := t.firstDefaultHost(); route != "" {
-			return "", false, fmt.Errorf("%s: \"${proxy.%s.host}\" needs a cluster domain; set one with mooctl cluster domain", fieldPath, route)
+			return "", false, fmt.Errorf("%s: \"${proxy.%s.host}\" needs a cluster domain; set domain in cluster.yaml and run mooctl cluster apply, or configure it in the Console", fieldPath, route)
 		}
 	}
 	hasSec := t.hasSecret()
@@ -244,7 +245,7 @@ func (c *compiler) compile(fieldPath, raw string, allowSecrets bool) (template, 
 				}
 				c.usedSecrets[secName] = storeKey
 				flush()
-				out = append(out, token{kind: tokenSecret, value: storeKey})
+				out = append(out, token{kind: tokenSecret, value: storeKey, name: secName})
 			case "proxy":
 				if len(parts) != 3 || model.CheckName(parts[1]) != nil {
 					return nil, fmt.Errorf("%s: invalid reference \"${%s}\"", fieldPath, safeExpr(expr))

@@ -3,8 +3,13 @@ package k3s
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -13,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -217,6 +223,28 @@ func ensureTraefikConfig(ctx context.Context, cp orchestrator.Host) error {
 	}
 	if err := write(ctx, cp, path, want); err != nil {
 		return fmt.Errorf("writing Traefik's configuration: %w", err)
+	}
+	return nil
+}
+
+func ensurePermissionsManifest(ctx context.Context, cp orchestrator.Host, drivers []storageDriver) error {
+	if cp == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	path := autoDeployFile(manifestPermissions)
+	want := permissionObjects(drivers)
+	got, err := cp.Run(ctx, "cat "+shellQuote(path), nil)
+	if err == nil && got == want {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err := write(ctx, cp, path, want); err != nil {
+		return fmt.Errorf("writing Day-0 permissions manifest: %w", err)
 	}
 	return nil
 }
@@ -530,6 +558,37 @@ func (a *api) bootstrapMissing(ctx context.Context) ([]string, error) {
 			return nil, fmt.Errorf("discovering %s: %w", crd.label, err)
 		}
 	}
+
+	liveVAPs := map[string]bool{}
+	if vaps, err := a.client.AdmissionregistrationV1().ValidatingAdmissionPolicies().List(ctx, metav1.ListOptions{}); err == nil {
+		for _, v := range vaps.Items {
+			if v.DeletionTimestamp == nil {
+				liveVAPs[v.Name] = true
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("listing ValidatingAdmissionPolicies: %w", err)
+	}
+
+	liveVAPBs := map[string]bool{}
+	if vapbs, err := a.client.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().List(ctx, metav1.ListOptions{}); err == nil {
+		for _, b := range vapbs.Items {
+			if b.DeletionTimestamp == nil {
+				liveVAPBs[b.Name] = true
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("listing ValidatingAdmissionPolicyBindings: %w", err)
+	}
+
+	for _, vapName := range day0VAPNames() {
+		if !liveVAPs[vapName] {
+			missing = append(missing, "ValidatingAdmissionPolicy/"+vapName)
+		}
+		if !liveVAPBs[vapName] {
+			missing = append(missing, "ValidatingAdmissionPolicyBinding/"+vapName)
+		}
+	}
 	return missing, nil
 }
 
@@ -537,6 +596,9 @@ func bootstrapProgressState(missing []string) string {
 	var waiting []string
 	if slices.ContainsFunc(missing, func(s string) bool { return strings.HasPrefix(s, systemNamespace) }) {
 		waiting = append(waiting, "system namespace")
+	}
+	if slices.ContainsFunc(missing, func(s string) bool { return strings.HasPrefix(s, "ValidatingAdmissionPolicy") }) {
+		waiting = append(waiting, "admission policies")
 	}
 	if slices.ContainsFunc(missing, func(s string) bool { return strings.HasPrefix(s, "cert-manager") }) {
 		waiting = append(waiting, "cert-manager")
@@ -547,7 +609,7 @@ func bootstrapProgressState(missing []string) string {
 	if len(waiting) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d of 3 ready: waiting for %s", 3-len(waiting), waiting[0])
+	return fmt.Sprintf("%d of 4 ready: waiting for %s", 4-len(waiting), waiting[0])
 }
 
 func (a *api) waitBootstrapReady(ctx context.Context, tell func(orchestrator.Progress)) error {
@@ -559,7 +621,8 @@ func (a *api) waitBootstrapReady(ctx context.Context, tell func(orchestrator.Pro
 	err := poll(ctx, servicesTimeout, a.pollEvery(), func(ctx context.Context) (bool, error) {
 		still, err := a.bootstrapMissing(ctx)
 		if err != nil {
-			if ctx.Err() == nil || (len(missing) == 0 && lastErr == nil) {
+			deadlineClobber := len(missing) > 0 && (errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "would exceed context deadline"))
+			if !deadlineClobber && (ctx.Err() == nil || (len(missing) == 0 && lastErr == nil)) {
 				lastErr = err
 			}
 			if tell != nil && !waited {
@@ -638,20 +701,33 @@ func (a *api) publicAddresses(ctx context.Context, added model.Node, leaving str
 }
 
 func (a *api) nodeAddresses(ctx context.Context, added model.Node, leaving string) ([]netip.Addr, error) {
+	var pending []model.Node
+	if added.Name != "" {
+		pending = []model.Node{added}
+	}
+	return a.nodeAddressesWithPending(ctx, pending, leaving)
+}
+
+func (a *api) nodeAddressesWithPending(ctx context.Context, pending []model.Node, leaving string) ([]netip.Addr, error) {
 	nodes, err := a.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing the cluster's nodes: %w", err)
 	}
+	pendingByName := make(map[string]model.Node, len(pending))
+	for _, p := range pending {
+		if p.Name != "" && p.Name != leaving {
+			pendingByName[p.Name] = p
+		}
+	}
 	var addrs []netip.Addr
-	joined := false
+	joined := make(map[string]bool, len(pendingByName))
 	for _, n := range nodes.Items {
 		if n.Name == leaving {
 			continue
 		}
-		if added.Name != "" && n.Name == added.Name {
-			joined = true
-			addrs = append(addrs, added.PrivateAddress, added.PublicAddress)
-			continue
+		if p, ok := pendingByName[n.Name]; ok {
+			joined[n.Name] = true
+			addrs = append(addrs, p.PrivateAddress, p.PublicAddress)
 		}
 		for _, said := range n.Status.Addresses {
 			if said.Type == corev1.NodeInternalIP || said.Type == corev1.NodeExternalIP {
@@ -661,15 +737,31 @@ func (a *api) nodeAddresses(ctx context.Context, added model.Node, leaving strin
 			}
 		}
 	}
-	if added.Name != "" && !joined && added.Name != leaving {
-		addrs = append(addrs, added.PrivateAddress, added.PublicAddress)
+	for _, p := range pending {
+		if p.Name != "" && p.Name != leaving && !joined[p.Name] {
+			addrs = append(addrs, p.PrivateAddress, p.PublicAddress)
+		}
 	}
 	return uniqueIPv4(addrs), nil
 }
 
 func (a *api) reconcileAppNetworkPolicies(ctx context.Context, added model.Node, leaving string) error {
-	nodeIPs, err := a.nodeAddresses(ctx, added, leaving)
+	var pending []model.Node
+	if added.Name != "" {
+		pending = []model.Node{added}
+	}
+	return a.reconcileAppNetworkPoliciesWithPending(ctx, pending, leaving)
+}
+
+func (a *api) reconcileAppNetworkPoliciesWithPending(ctx context.Context, pending []model.Node, leaving string) error {
+	nodeIPs, err := a.nodeAddressesWithPending(ctx, pending, leaving)
 	if err != nil {
+		return err
+	}
+	if err := a.reconcileServerNetworkPolicyNodes(ctx, nodeIPs); err != nil {
+		return err
+	}
+	if err := a.reconcileBuilderNetworkPolicyNodes(ctx, nodeIPs); err != nil {
 		return err
 	}
 	apps, err := a.appNamespaces(ctx)
@@ -709,8 +801,16 @@ func (b *Backend) reconcileCertificates(ctx context.Context, a *api, acme model.
 		return false, err
 	}
 	rec := a.objects()
-	issuer := issuerObject(acme, controlPlane.IsValid() || len(others) > 0)
+	hasPublic := controlPlane.IsValid() || len(others) > 0
+	issuer := issuerObject(acme, hasPublic)
 	objs := addressObjectList(acme, controlPlane, others)
+	if !hasPublic {
+		if hasPrivateCA, cerr := a.hasPrivateServerTLSCA(ctx); cerr != nil {
+			return false, fmt.Errorf("checking private server TLS CA: %w", cerr)
+		} else if hasPrivateCA {
+			objs = append(objs, privateDefaultTLSStoreObject())
+		}
+	}
 	checkObjs := make([]*unstructured.Unstructured, 0, 1+len(objs))
 	checkObjs = append(checkObjs, issuer)
 	checkObjs = append(checkObjs, objs...)
@@ -747,8 +847,59 @@ const (
 	consoleStateRead    = 5 * time.Second
 )
 
-func systemObjects(controlPlane netip.Addr) string {
+func (a *api) reconcileServerNetworkPolicyNodes(ctx context.Context, nodeIPs []netip.Addr) error {
+	existing, err := a.client.NetworkingV1().NetworkPolicies(systemNamespace).Get(ctx, consoleName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading server network policy: %w", err)
+	}
+	if existing == nil || existing.DeletionTimestamp != nil {
+		return nil
+	}
+	var cpAddrs []netip.Addr
+	var registryCP netip.Addr
+	for _, rule := range existing.Spec.Egress {
+		hasAPI := false
+		hasReg := false
+		for _, port := range rule.Ports {
+			if port.Port == nil {
+				continue
+			}
+			switch port.Port.IntVal {
+			case 6443:
+				hasAPI = true
+			case defaultRegistryPort:
+				hasReg = true
+			}
+		}
+		if !hasAPI && !hasReg {
+			continue
+		}
+		for _, peer := range rule.To {
+			if peer.IPBlock == nil || peer.IPBlock.CIDR == "0.0.0.0/0" {
+				continue
+			}
+			pfx, perr := netip.ParsePrefix(peer.IPBlock.CIDR)
+			if perr != nil || !pfx.Addr().Is4() || pfx.Bits() != 32 {
+				continue
+			}
+			if hasAPI {
+				cpAddrs = append(cpAddrs, pfx.Addr())
+			}
+			if hasReg {
+				registryCP = pfx.Addr()
+			}
+		}
+	}
+	np := serverNetworkPolicyObject(cpAddrs, registryCP, nodeIPs...)
+	return a.objects().put(ctx, np, putOptions{check: refuseClusterTerminating})
+}
+
+func systemObjects(controlPlane netip.Addr, extraExcluded ...netip.Addr) string {
 	apiserverRule := ""
+	excludedSet := map[string]struct{}{}
 	if cp := controlPlane.Unmap(); cp.Is4() {
 		apiserverRule = fmt.Sprintf(`    - to:
         - ipBlock:
@@ -756,13 +907,31 @@ func systemObjects(controlPlane netip.Addr) string {
       ports:
         - protocol: TCP
           port: 6443
-`, cp.String())
+        - protocol: TCP
+          port: %d
+`, cp.String(), defaultRegistryPort)
+		excludedSet[cp.String()+"/32"] = struct{}{}
 	}
+	for _, raw := range extraExcluded {
+		if u := raw.Unmap(); u.Is4() {
+			excludedSet[u.String()+"/32"] = struct{}{}
+		}
+	}
+	var cpExceptBuf strings.Builder
+	for _, cidr := range slices.Sorted(maps.Keys(excludedSet)) {
+		fmt.Fprintf(&cpExceptBuf, "              - %s\n", cidr)
+	}
+	cpExcept := cpExceptBuf.String()
 	sysNSLabels := yamlMap(4, systemNamespaceLabels())
+	buildsNSLabels := yamlMap(4, buildsNamespaceLabels())
 	sysLabels := yamlMap(4, systemLabels(partSystem))
+	buildsLabels := yamlMap(4, systemLabels(partBuilds))
 	conLabels := yamlMap(4, systemLabels(partConsole))
 	conSel := yamlMap(6, consoleSelector())
+	conPeerSel := yamlMap(14, consoleSelector())
 	kubeSysNS := yamlMap(14, namespaceSelectorLabels(kubeSystemNamespace))
+	sysNSSelector := yamlMap(14, namespaceSelectorLabels(systemNamespace))
+	buildsNSSelector := yamlMap(14, namespaceSelectorLabels(buildsNamespace))
 	traefikPeer := yamlMap(14, traefikPeerSelector())
 	dnsPeer := yamlMap(14, kubeDNSPeerSelector())
 	solverSel := yamlMap(6, solverSelector())
@@ -772,15 +941,62 @@ metadata:
   name: %[1]s
   labels:
 %[13]s---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+apiVersion: v1
+kind: Namespace
 metadata:
-  name: %[14]s
+  name: %[15]s
   labels:
-%[5]srules:
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create", "get"]
+%[16]s---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: %[12]s
+  namespace: %[15]s
+  labels:
+%[17]sspec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: %[18]s
+  namespace: %[15]s
+  labels:
+%[17]sspec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+%[8]s          podSelector:
+            matchLabels:
+%[10]s      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+%[19]s          podSelector:
+            matchLabels:
+%[20]s      ports:
+        - protocol: TCP
+          port: %[21]d
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.42.0.0/16
+              - 10.43.0.0/16
+              - 169.254.0.0/16
+%[14]s      ports:
+        - protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -815,6 +1031,12 @@ metadata:
 %[9]s      ports:
         - protocol: TCP
           port: 8080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+%[22]s      ports:
+        - protocol: TCP
+          port: %[21]d
   egress:
     - to:
         - namespaceSelector:
@@ -833,9 +1055,8 @@ metadata:
               - 10.42.0.0/16
               - 10.43.0.0/16
               - 169.254.0.0/16
-      ports:
+%[14]s      ports:
         - protocol: TCP
-          port: 443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -857,10 +1078,10 @@ metadata:
 %[9]s      ports:
         - protocol: TCP
           port: 8089
-`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels, appExecClusterRoleName)
+`, systemNamespace, consoleName, apiserverRule, http01SolverPolicyName, sysLabels, conLabels, conSel, kubeSysNS, traefikPeer, dnsPeer, solverSel, defaultDenyPolicyName, sysNSLabels, cpExcept, buildsNamespace, buildsNSLabels, buildsLabels, buildNetworkPolicyName, sysNSSelector, conPeerSel, builderPort, buildsNSSelector)
 }
 
-func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructured {
+func serverNetworkPolicyObject(addresses []netip.Addr, registryCP netip.Addr, extraExcluded ...netip.Addr) *unstructured.Unstructured {
 	egress := []any{
 		map[string]any{
 			"to": []any{
@@ -875,6 +1096,7 @@ func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructure
 			},
 		},
 	}
+	regAddr := registryCP.Unmap()
 	seen := map[netip.Addr]bool{}
 	for _, raw := range addresses {
 		cp := raw.Unmap()
@@ -882,26 +1104,56 @@ func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructure
 			continue
 		}
 		seen[cp] = true
+		ports := []any{
+			map[string]any{"protocol": "TCP", "port": int64(6443)},
+		}
+		if regAddr.Is4() && cp == regAddr {
+			ports = append(ports, map[string]any{"protocol": "TCP", "port": int64(defaultRegistryPort)})
+		}
 		egress = append(egress, map[string]any{
 			"to": []any{
 				map[string]any{"ipBlock": map[string]any{"cidr": cp.String() + "/32"}},
 			},
+			"ports": ports,
+		})
+	}
+	if regAddr.Is4() && !seen[regAddr] {
+		egress = append(egress, map[string]any{
+			"to": []any{
+				map[string]any{"ipBlock": map[string]any{"cidr": regAddr.String() + "/32"}},
+			},
 			"ports": []any{
-				map[string]any{"protocol": "TCP", "port": int64(6443)},
+				map[string]any{"protocol": "TCP", "port": int64(defaultRegistryPort)},
 			},
 		})
+	}
+	except := []any{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16"}
+	excludedSet := map[string]struct{}{}
+	for cp := range seen {
+		excludedSet[cp.String()+"/32"] = struct{}{}
+	}
+	if regAddr.Is4() {
+		excludedSet[regAddr.String()+"/32"] = struct{}{}
+	}
+	for _, raw := range extraExcluded {
+		if u := raw.Unmap(); u.Is4() {
+			excludedSet[u.String()+"/32"] = struct{}{}
+		}
+	}
+	for _, cidr := range slices.Sorted(maps.Keys(excludedSet)) {
+		except = append(except, cidr)
 	}
 	egress = append(egress, map[string]any{
 		"to": []any{
 			map[string]any{
 				"ipBlock": map[string]any{
 					"cidr":   "0.0.0.0/0",
-					"except": []any{"10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16"},
+					"except": except,
 				},
 			},
 		},
 		"ports": []any{
-			map[string]any{"protocol": "TCP", "port": int64(443)},
+			map[string]any{"protocol": "TCP"},
 		},
 	})
 	return &unstructured.Unstructured{Object: map[string]any{
@@ -925,6 +1177,16 @@ func serverNetworkPolicyObject(addresses []netip.Addr) *unstructured.Unstructure
 					},
 					"ports": []any{
 						map[string]any{"protocol": "TCP", "port": int64(8080)},
+					},
+				},
+				map[string]any{
+					"from": []any{
+						map[string]any{
+							"namespaceSelector": map[string]any{"matchLabels": namespaceSelectorLabels(buildsNamespace)},
+						},
+					},
+					"ports": []any{
+						map[string]any{"protocol": "TCP", "port": int64(builderPort)},
 					},
 				},
 			},
@@ -968,28 +1230,31 @@ func ensureSystemNamespacePSALabels(ctx context.Context, a *api) error {
 	return err
 }
 
-func appExecClusterRoleObject() *unstructured.Unstructured {
-	return &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "rbac.authorization.k8s.io/v1",
-		"kind":       "ClusterRole",
-		"metadata": map[string]any{
-			"name":   appExecClusterRoleName,
-			"labels": systemLabels(partSystem),
-		},
-		"rules": []any{
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"pods/exec"},
-				"verbs":     []any{"create", "get"},
-			},
-		},
-	}}
-}
-
 var consoleIngressEntry = objectEntry{
 	gk:        schema.GroupKind{Group: "traefik.io", Kind: "IngressRoute"},
 	namespace: systemNamespace,
 	name:      consoleName,
+}
+
+func serverRegistrySecretObject(reg *model.ServerRegistryTLS) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]any{
+			"name":      serverRegistrySecretName,
+			"namespace": systemNamespace,
+			"labels":    systemLabels(partConsole),
+		},
+		"type": "Opaque",
+		"data": map[string]any{
+			"address":   base64.StdEncoding.EncodeToString([]byte(reg.Address)),
+			"ca.crt":    base64.StdEncoding.EncodeToString(reg.CACert),
+			"admin.crt": base64.StdEncoding.EncodeToString(reg.AdminCert),
+			"admin.key": base64.StdEncoding.EncodeToString(reg.AdminKey),
+			"node.crt":  base64.StdEncoding.EncodeToString(reg.NodeCert),
+			"node.key":  base64.StdEncoding.EncodeToString(reg.NodeKey),
+		},
+	}}
 }
 
 func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*unstructured.Unstructured {
@@ -1011,82 +1276,6 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 				"name":      consoleName,
 				"namespace": systemNamespace,
 				"labels":    labels(),
-			},
-		}},
-		{Object: map[string]any{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRole",
-			"metadata": map[string]any{
-				"name":   consoleName,
-				"labels": labels(),
-			},
-			"rules": []any{
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"pods", "namespaces", "configmaps", "persistentvolumes", "persistentvolumeclaims"},
-					"verbs":     []any{"get", "list"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"replicationcontrollers", "nodes"},
-					"verbs":     []any{"list"},
-				},
-				map[string]any{
-					"apiGroups": []any{"apps"},
-					"resources": []any{"deployments", "replicasets", "statefulsets", "daemonsets"},
-					"verbs":     []any{"get", "list"},
-				},
-				map[string]any{
-					"apiGroups": []any{"batch"},
-					"resources": []any{"cronjobs", "jobs"},
-					"verbs":     []any{"list"},
-				},
-				map[string]any{
-					"apiGroups": []any{"networking.k8s.io"},
-					"resources": []any{"ingresses"},
-					"verbs":     []any{"list"},
-				},
-				map[string]any{
-					"apiGroups": []any{"storage.k8s.io"},
-					"resources": []any{"storageclasses", "csidrivers", "volumeattachments"},
-					"verbs":     []any{"get", "list"},
-				},
-				map[string]any{
-					"apiGroups": []any{"apiregistration.k8s.io"},
-					"resources": []any{"apiservices"},
-					"verbs":     []any{"get"},
-				},
-				map[string]any{
-					"apiGroups": []any{"cert-manager.io"},
-					"resources": []any{"clusterissuers", "certificates"},
-					"verbs":     []any{"get"},
-				},
-				map[string]any{
-					"apiGroups": []any{""},
-					"resources": []any{"pods/log"},
-					"verbs":     []any{"get"},
-				},
-			},
-		}},
-		appExecClusterRoleObject(),
-		{Object: map[string]any{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRoleBinding",
-			"metadata": map[string]any{
-				"name":   consoleName,
-				"labels": labels(),
-			},
-			"roleRef": map[string]any{
-				"apiGroup": "rbac.authorization.k8s.io",
-				"kind":     "ClusterRole",
-				"name":     consoleName,
-			},
-			"subjects": []any{
-				map[string]any{
-					"kind":      "ServiceAccount",
-					"name":      consoleName,
-					"namespace": systemNamespace,
-				},
 			},
 		}},
 		{Object: map[string]any{
@@ -1146,6 +1335,8 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 								"name":  consoleContainer,
 								"image": console.Image,
 								"securityContext": map[string]any{
+									"runAsNonRoot":             true,
+									"runAsUser":                int64(65532),
 									"readOnlyRootFilesystem":   true,
 									"allowPrivilegeEscalation": false,
 									"capabilities": map[string]any{
@@ -1156,6 +1347,10 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 									map[string]any{
 										"name":          "http",
 										"containerPort": int64(8080),
+									},
+									map[string]any{
+										"name":          "builder",
+										"containerPort": int64(builderPort),
 									},
 								},
 								"readinessProbe": map[string]any{
@@ -1173,6 +1368,11 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 										"name":      "data",
 										"mountPath": "/var/lib/moostack",
 									},
+									map[string]any{
+										"name":      "registry",
+										"mountPath": serverRegistryMountPath,
+										"readOnly":  true,
+									},
 								},
 							},
 						},
@@ -1187,6 +1387,14 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 								"name": "data",
 								"persistentVolumeClaim": map[string]any{
 									"claimName": serverDataPVCName,
+								},
+							},
+							map[string]any{
+								"name": "registry",
+								"secret": map[string]any{
+									"secretName":  serverRegistrySecretName,
+									"optional":    true,
+									"defaultMode": int64(0o400),
 								},
 							},
 						},
@@ -1210,9 +1418,37 @@ func consoleObjectList(console model.ConsoleSpec, addresses []netip.Addr) []*uns
 						"port":       int64(80),
 						"targetPort": "http",
 					},
+					map[string]any{
+						"name":       "builder",
+						"port":       int64(builderPort),
+						"targetPort": "builder",
+					},
 				},
 			},
 		}},
+	}
+	if console.Registry != nil {
+		regSec := serverRegistrySecretObject(console.Registry)
+		h := sha256.New()
+		h.Write([]byte(console.Registry.Address))
+		h.Write([]byte{0})
+		h.Write(console.Registry.CACert)
+		h.Write([]byte{0})
+		h.Write(console.Registry.AdminCert)
+		h.Write([]byte{0})
+		h.Write(console.Registry.AdminKey)
+		h.Write([]byte{0})
+		h.Write(console.Registry.NodeCert)
+		h.Write([]byte{0})
+		h.Write(console.Registry.NodeKey)
+		regHash := hex.EncodeToString(h.Sum(nil))[:secretHashHexLen]
+		for _, o := range objs {
+			if o.GetKind() == "Deployment" && o.GetName() == consoleName {
+				_ = unstructured.SetNestedField(o.Object, regHash, "spec", "template", "metadata", "annotations", annotationRegistrySecretHash)
+				break
+			}
+		}
+		objs = append([]*unstructured.Unstructured{regSec}, objs...)
 	}
 	if len(hosts) > 0 {
 		objs = append(objs, consoleIngressRoute(
@@ -1264,6 +1500,11 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 	if !isSafeConsoleImageRef(console.Image) {
 		return fmt.Errorf("console image %q is invalid", console.Image)
 	}
+	if console.Registry != nil {
+		if err := console.Registry.Validate(); err != nil {
+			return fmt.Errorf("server registry credentials: %w", err)
+		}
+	}
 	b.mu.Lock()
 	hasConn := b.api != nil || b.host != nil
 	b.mu.Unlock()
@@ -1276,24 +1517,69 @@ func (b *Backend) runConsole(ctx context.Context, console model.ConsoleSpec, add
 		return err
 	}
 	objs := consoleObjectList(console, addresses)
+	permObjs := permissionObjectList(b.storageDrivers())
 	policyAddrs := append([]netip.Addr(nil), addresses...)
-	if cp := b.clusterSnapshot().ControlPlane; cp.IsValid() {
-		policyAddrs = append(policyAddrs, cp)
+	cpPriv := b.clusterSnapshot().ControlPlane
+	if cpPriv.IsValid() {
+		policyAddrs = append(policyAddrs, cpPriv)
+	} else {
+		for _, a := range addresses {
+			if u := a.Unmap(); u.Is4() && !public(u) {
+				cpPriv = u
+				break
+			}
+		}
+		if !cpPriv.IsValid() && console.Registry != nil {
+			if host, _, err := net.SplitHostPort(console.Registry.Address); err == nil {
+				if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is4() {
+					cpPriv = addr.Unmap()
+				}
+			}
+		}
 	}
-	netpol := serverNetworkPolicyObject(policyAddrs)
+	nodeIPs, err := a.nodeAddressesWithPending(ctx, b.effectivePendingNodes(ctx, model.Node{}, ""), "")
+	if err != nil {
+		return fmt.Errorf("applying the console's objects: %w", err)
+	}
+	netpol := serverNetworkPolicyObject(policyAddrs, cpPriv, nodeIPs...)
+	buildsObjs := buildsSystemObjects(nodeIPs)
 	rec := a.objects()
 	if err := ensureSystemNamespacePSALabels(ctx, a); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)
 	}
-	if err := rec.preflight(ctx, append([]*unstructured.Unstructured{netpol}, objs...), refuseClusterTerminating); err != nil {
+	allObjs := make([]*unstructured.Unstructured, 0, 1+len(buildsObjs)+len(permObjs)+len(objs))
+	allObjs = append(allObjs, netpol)
+	allObjs = append(allObjs, buildsObjs...)
+	allObjs = append(allObjs, permObjs...)
+	allObjs = append(allObjs, objs...)
+	if err := rec.preflight(ctx, allObjs, refuseClusterTerminating); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)
 	}
 	if err := rec.put(ctx, netpol, putOptions{check: refuseClusterTerminating}); err != nil {
 		return fmt.Errorf("applying the console's objects: %w", err)
 	}
+	for _, obj := range buildsObjs {
+		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
+			return fmt.Errorf("applying the console's objects: %w", err)
+		}
+	}
+	cpHost, _ := b.controlPlane()
+	if err := ensurePermissionsManifest(ctx, cpHost, b.storageDrivers()); err != nil {
+		return fmt.Errorf("applying the console's objects: %w", err)
+	}
+	for _, obj := range permObjs {
+		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
+			return fmt.Errorf("applying the console's objects: %w", err)
+		}
+	}
 	for _, obj := range objs {
 		if err := rec.put(ctx, obj, putOptions{check: refuseClusterTerminating}); err != nil {
 			return fmt.Errorf("applying the console's objects: %w", err)
+		}
+	}
+	if cpPriv.IsValid() {
+		if err := b.ensurePrivateServerTLS(ctx, a, cpPriv); err != nil {
+			return fmt.Errorf("applying private server TLS: %w", err)
 		}
 	}
 	if !hasEntry(entriesOf(objs), consoleIngressEntry) {
@@ -1542,8 +1828,13 @@ func (b *Backend) backfillAppExecAccess(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := a.objects().put(ctx, appExecClusterRoleObject(), putOptions{check: refuseClusterTerminating}); err != nil {
-		return fmt.Errorf("ensuring app exec cluster role: %w", err)
+	if err := a.objects().put(ctx, staticAppManagerClusterRoleObject(), putOptions{check: refuseClusterTerminating}); err != nil {
+		if !apierrors.IsForbidden(err) {
+			return fmt.Errorf("ensuring app manager cluster role: %w", err)
+		}
+		if _, getErr := a.client.RbacV1().ClusterRoles().Get(ctx, appManagerClusterRoleName, metav1.GetOptions{}); getErr != nil {
+			return fmt.Errorf("ensuring app manager cluster role: %w", err)
+		}
 	}
 	apps, err := a.appNamespaces(ctx)
 	if err != nil {
@@ -1561,17 +1852,73 @@ func (b *Backend) backfillAppExecAccess(ctx context.Context) error {
 	slices.SortFunc(refs, model.AppRef.Compare)
 	return each(ctx, len(refs), 16, func(ctx context.Context, i int) error {
 		ref := refs[i]
-		rb := serverExecRoleBinding(ref)
+		ns := namespaceOf(ref)
+		rb := serverAppRoleBinding(ref)
 		err := a.objects().putApp(ctx, ref, rb)
-		if err == nil || apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
-			return nil
-		}
-		if errors.Is(err, errObjectTerminating) || apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-			ns, gerr := a.client.CoreV1().Namespaces().Get(ctx, namespaceOf(ref), metav1.GetOptions{})
-			if apierrors.IsNotFound(gerr) || (gerr == nil && ns.DeletionTimestamp != nil) {
+		if err != nil {
+			if apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) || isGone(err, "namespaces") {
 				return nil
 			}
+			if errors.Is(err, errObjectTerminating) || apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+				liveNS, gerr := a.client.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+				if apierrors.IsNotFound(gerr) || (gerr == nil && liveNS.DeletionTimestamp != nil) {
+					return nil
+				}
+			}
+			return fmt.Errorf("backfilling server app access for %s: %w", ref, err)
 		}
-		return fmt.Errorf("backfilling server exec access for %s: %w", ref, err)
+		if err := a.waitServerAppAccessReady(ctx, ns); err != nil {
+			return fmt.Errorf("verifying server app access for %s: %w", ref, err)
+		}
+		if delErr := a.client.RbacV1().RoleBindings(ns).Delete(ctx, serverExecRoleBindingName, metav1.DeleteOptions{}); delErr != nil && !apierrors.IsNotFound(delErr) {
+			if apierrors.HasStatusCause(delErr, corev1.NamespaceTerminatingCause) || isGone(delErr, "namespaces") {
+				return nil
+			}
+			return fmt.Errorf("removing legacy exec role binding for %s: %w", ref, delErr)
+		}
+		return nil
 	})
+}
+
+func (a *api) waitServerAppAccessReady(ctx context.Context, ns string) error {
+	checks := []authorizationv1.ResourceAttributes{
+		{Namespace: ns, Verb: "create", Resource: "pods", Subresource: "exec"},
+		{Namespace: ns, Verb: "create", Resource: "secrets"},
+	}
+	var lastErr error
+	err := poll(ctx, rbacPropagationTimeout, 50*time.Millisecond, func(ctx context.Context) (bool, error) {
+		for i := range checks {
+			sar, err := a.client.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authorizationv1.SubjectAccessReview{
+				Spec: authorizationv1.SubjectAccessReviewSpec{
+					User:               serverServiceAccountUser,
+					ResourceAttributes: &checks[i],
+				},
+			}, metav1.CreateOptions{})
+			if apierrors.IsForbidden(err) {
+				return true, a.waitSelfAppAccessReady(ctx, ns)
+			}
+			if apierrors.IsNotFound(err) || apierrors.IsMethodNotSupported(err) {
+				return true, nil
+			}
+			if err != nil {
+				if isTransientRBACCheckError(err) {
+					lastErr = err
+					return false, nil
+				}
+				return false, err
+			}
+			lastErr = nil
+			if !sar.Status.Allowed {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if errors.Is(err, errNotInTime) {
+		if lastErr != nil {
+			return fmt.Errorf("server RBAC permissions in %s did not propagate in time: %w", ns, lastErr)
+		}
+		return fmt.Errorf("server RBAC permissions in %s did not propagate in time", ns)
+	}
+	return err
 }

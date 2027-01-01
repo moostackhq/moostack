@@ -137,8 +137,8 @@ func TestReconcileFeaturesMetricsServerAgainstRealAPIServer(t *testing.T) {
 		t.Errorf("RoleBinding/metrics-server-auth-reader still exists after disable: %v", err)
 	}
 	for _, cr := range []string{"system:aggregated-metrics-reader", "system:metrics-server"} {
-		if _, err := admin.RbacV1().ClusterRoles().Get(ctx, cr, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-			t.Errorf("ClusterRole/%s still exists after disable: %v", cr, err)
+		if _, err := admin.RbacV1().ClusterRoles().Get(ctx, cr, metav1.GetOptions{}); err != nil {
+			t.Errorf("static Day-0 ClusterRole/%s missing after disable: %v", cr, err)
 		}
 	}
 	for _, crb := range []string{"metrics-server:system:auth-delegator", "system:metrics-server"} {

@@ -41,6 +41,8 @@ func resourceToListKind(resource string) string {
 	switch resource {
 	case "nodes":
 		return "NodeList"
+	case "namespaces":
+		return "NamespaceList"
 	case "persistentvolumes":
 		return "PersistentVolumeList"
 	case "persistentvolumeclaims":
@@ -63,6 +65,10 @@ func resourceToListKind(resource string) string {
 		return "CSIDriverList"
 	case "volumeattachments":
 		return "VolumeAttachmentList"
+	case "validatingadmissionpolicies":
+		return "ValidatingAdmissionPolicyList"
+	case "validatingadmissionpolicybindings":
+		return "ValidatingAdmissionPolicyBindingList"
 	default:
 		return "List"
 	}
@@ -2892,7 +2898,7 @@ func TestApplyCSIProviderLowercaseRecordedStorageClassEnforcesInUseGuard(t *test
 	if err != nil {
 		t.Fatalf("BuildCSIPlan: %v", err)
 	}
-	err = b.api.applyCSIProvider(t.Context(), hetznerProviderName, plan, entriesOf(plan.Objects), nil)
+	err = b.api.applyCSIProvider(t.Context(), hetznerProviderName, plan, entriesOf(plan.Objects), b.storageDrivers(), nil)
 	if err == nil || !strings.Contains(err.Error(), "acme/prod/api/data") {
 		t.Fatalf("applyCSIProvider(lowercase recorded SC in use) = %v, want in-use refusal naming acme/prod/api/data", err)
 	}
@@ -2904,7 +2910,7 @@ func TestApplyCSIProviderLowercaseRecordedStorageClassEnforcesInUseGuard(t *test
 	s2.put(storageRecordObject(partHCloudCSI, hetznerProviderName, []objectEntry{
 		{gk: schema.GroupKind{Group: "storage.k8s.io", Kind: "StorageClass"}, namespace: kubeSystemNamespace, name: "hetzner"},
 	}))
-	if err := b2.api.applyCSIProvider(t.Context(), hetznerProviderName, plan, entriesOf(plan.Objects), nil); err != nil {
+	if err := b2.api.applyCSIProvider(t.Context(), hetznerProviderName, plan, entriesOf(plan.Objects), b2.storageDrivers(), nil); err != nil {
 		t.Fatalf("applyCSIProvider(malformed namespaced StorageClass record entry): %v", err)
 	}
 	if s2.get(fakeObjKey("storage.k8s.io", "storageclasses", "", "hetzner")) == nil {

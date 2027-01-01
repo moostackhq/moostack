@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -20,6 +21,8 @@ import (
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/server"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/store/sqlite"
 )
 
 func TestMain(m *testing.M) {
@@ -279,5 +282,123 @@ func TestServerHelpAndFlagPartitions(t *testing.T) {
 		if err := run(context.Background(), args, io.Discard, fakeCluster); err == nil {
 			t.Errorf("run(%v) succeeded, want error", args)
 		}
+	}
+}
+
+func TestServerStartupRecoversStaleOperationsAndDeadLocks(t *testing.T) {
+	addr, socket, db := freeAddress(t), socketPath(t), dbPath(t)
+
+	seedStore, err := sqlite.Open(t.Context(), db)
+	if err != nil {
+		t.Fatalf("seed sqlite.Open: %v", err)
+	}
+	if _, err := seedStore.StartOperation(t.Context(), store.StartOperationParams{
+		ID:             "op_stale_boot",
+		IdempotencyKey: "idem-stale-boot",
+		Kind:           "cluster.apply",
+		BootID:         "crashed-boot-0",
+		Now:            time.Now().UTC(),
+		LeaseTTL:       time.Hour,
+	}); err != nil {
+		t.Fatalf("seed StartOperation: %v", err)
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatalf("seed Close: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, []string{"-listen", addr, "-socket", socket, "-db", db}, io.Discard, fakeCluster)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	})
+	answers(t, addr, &bytes.Buffer{})
+
+	tok, err := server.RequestAPIToken(t.Context(), socket)
+	if err != nil {
+		t.Fatalf("RequestAPIToken: %v", err)
+	}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/api/v1/operations/op_stale_boot", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET recovered op: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET recovered op status = %d, want 200", resp.StatusCode)
+	}
+	var op store.Operation
+	if err := json.NewDecoder(resp.Body).Decode(&op); err != nil {
+		t.Fatalf("decoding recovered op: %v", err)
+	}
+	if op.Status != store.OpInterrupted {
+		t.Errorf("recovered op status = %q, want interrupted", op.Status)
+	}
+
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		t.Fatalf("server shutdown err = %v", err)
+	}
+
+	checkStore, err := sqlite.Open(t.Context(), db)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	defer checkStore.Close()
+	if _, err := checkStore.GetOperationLock(t.Context()); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("dead lock was not cleared on startup recovery: err = %v", err)
+	}
+}
+
+func TestServeRefusesOccupiedPortWithoutMutatingSQLite(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "live.db")
+	socket := filepath.Join(dir, "server.sock")
+
+	st, err := sqlite.Open(t.Context(), db)
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	if _, err := st.StartOperation(t.Context(), store.StartOperationParams{
+		ID:             "op_live",
+		IdempotencyKey: "idem-live",
+		Kind:           "cluster.apply",
+		BootID:         "live-boot-1",
+		Now:            time.Now().UTC(),
+		LeaseTTL:       time.Hour,
+	}); err != nil {
+		t.Fatalf("StartOperation: %v", err)
+	}
+	_ = st.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	if err := run(t.Context(), []string{"-listen", ln.Addr().String(), "-socket", socket, "-db", db}, io.Discard, fakeCluster); err == nil {
+		t.Fatal("run on occupied listen port unexpectedly succeeded")
+	}
+
+	checkStore, err := sqlite.Open(t.Context(), db)
+	if err != nil {
+		t.Fatalf("reopen sqlite: %v", err)
+	}
+	defer checkStore.Close()
+	op, err := checkStore.GetOperation(t.Context(), "op_live")
+	if err != nil || op.Status != store.OpRunning {
+		t.Fatalf("failed startup mutated live op: %+v (err=%v), want running", op, err)
+	}
+	lock, err := checkStore.GetOperationLock(t.Context())
+	if err != nil || lock.OperationID != "op_live" {
+		t.Fatalf("failed startup disturbed live lock: %+v (err=%v)", lock, err)
 	}
 }

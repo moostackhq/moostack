@@ -272,8 +272,8 @@ func FuzzObjectsOfEnvAndCommandRoundTrip(f *testing.F) {
 		if parsed[0].GetKind() != "NetworkPolicy" || parsed[0].GetName() != appDefaultPolicyName {
 			t.Fatalf("parsed[0] = %s/%s, want NetworkPolicy/%s", parsed[0].GetKind(), parsed[0].GetName(), appDefaultPolicyName)
 		}
-		if parsed[1].GetKind() != "RoleBinding" || parsed[1].GetName() != serverExecRoleBindingName {
-			t.Fatalf("parsed[1] = %s/%s, want RoleBinding/%s", parsed[1].GetKind(), parsed[1].GetName(), serverExecRoleBindingName)
+		if parsed[1].GetKind() != "RoleBinding" || parsed[1].GetName() != serverAppRoleBindingName {
+			t.Fatalf("parsed[1] = %s/%s, want RoleBinding/%s", parsed[1].GetKind(), parsed[1].GetName(), serverAppRoleBindingName)
 		}
 		wantContainerSecName := ContainerSecretOf("web", "web", env)
 		wantCronSecName := CronSecretOf("web", "nightly", app.Cron[0].Env)
@@ -666,8 +666,8 @@ func TestCronObjectsEmitBareCronJobLabelsComposeCommandsUserAndCronOnlyApp(t *te
 		t.Fatalf("objectsOf(cronOnly): %v", err)
 	}
 	wantCronOnlySec := CronSecretOf("nightly", "backup", cronOnly.Cron[0].Env)
-	if len(coParsed) != 5 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != appDefaultPolicyName || coParsed[1].GetKind() != "RoleBinding" || coParsed[1].GetName() != serverExecRoleBindingName || coParsed[2].GetKind() != "Secret" || coParsed[2].GetName() != wantCronOnlySec || coParsed[3].GetKind() != "PersistentVolumeClaim" || coParsed[3].GetName() != "backups" || coParsed[4].GetKind() != "CronJob" || coParsed[4].GetName() != "backup" {
-		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/%s, RoleBinding/%s, Secret/%s, PVC/backups, CronJob/backup", coParsed, appDefaultPolicyName, serverExecRoleBindingName, wantCronOnlySec)
+	if len(coParsed) != 5 || coParsed[0].GetKind() != "NetworkPolicy" || coParsed[0].GetName() != appDefaultPolicyName || coParsed[1].GetKind() != "RoleBinding" || coParsed[1].GetName() != serverAppRoleBindingName || coParsed[2].GetKind() != "Secret" || coParsed[2].GetName() != wantCronOnlySec || coParsed[3].GetKind() != "PersistentVolumeClaim" || coParsed[3].GetName() != "backups" || coParsed[4].GetKind() != "CronJob" || coParsed[4].GetName() != "backup" {
+		t.Fatalf("cronOnly objects = %v, want NetworkPolicy/%s, RoleBinding/%s, Secret/%s, PVC/backups, CronJob/backup", coParsed, appDefaultPolicyName, serverAppRoleBindingName, wantCronOnlySec)
 	}
 	coC := coParsed[4].Object["spec"].(map[string]any)["jobTemplate"].(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	if coSC := coC["securityContext"].(map[string]any); coSC["runAsUser"] != int64(0) || coSC["runAsGroup"] != nil {
@@ -690,7 +690,7 @@ func TestSecretNonLeakageHashInjectivityCronPreUnlockAndScalarBase64(t *testing.
 		}
 		wantCronSec := CronSecretOf("nightly", "backup", app.Cron[0].Env)
 		if len(parsed) != 4 || parsed[0].GetKind() != "NetworkPolicy" || parsed[1].GetKind() != "RoleBinding" || parsed[2].GetKind() != "Secret" || parsed[2].GetName() != wantCronSec {
-			t.Fatalf("objects = %v, want NetworkPolicy/%s, RoleBinding/%s, Secret/%s, and CronJob/backup", parsed, appDefaultPolicyName, serverExecRoleBindingName, wantCronSec)
+			t.Fatalf("objects = %v, want NetworkPolicy/%s, RoleBinding/%s, Secret/%s, and CronJob/backup", parsed, appDefaultPolicyName, serverAppRoleBindingName, wantCronSec)
 		}
 		if imm, ok, _ := unstructured.NestedBool(parsed[2].Object, "immutable"); !ok || !imm {
 			t.Errorf("Secret immutable = (%v, %t), want true", imm, ok)

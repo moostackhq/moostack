@@ -149,15 +149,33 @@ func TestZotsUninstallWaitsForARunningInstall(t *testing.T) {
 	}
 }
 
-func TestZotDeniesOverlayCIDRInServiceUnit(t *testing.T) {
+func TestZotAllowsOverlayCIDRForServer(t *testing.T) {
 	got := mustZotScript(t, "amd64", netip.MustParseAddr("10.0.0.2"))
 	_, afterService, ok := strings.Cut(got, "[Service]\n")
 	if !ok {
 		t.Fatalf("missing [Service] section:\n%s", got)
 	}
 	serviceSection, _, _ := strings.Cut(afterService, "\n[Install]\n")
-	if !slices.Contains(strings.Split(serviceSection, "\n"), "IPAddressDeny=10.42.0.0/16") {
-		t.Errorf("[Service] lacks exact IPAddressDeny=10.42.0.0/16 line:\n%s", serviceSection)
+	if slices.Contains(strings.Split(serviceSection, "\n"), "IPAddressDeny=10.42.0.0/16") {
+		t.Errorf("[Service] must not set IPAddressDeny=10.42.0.0/16 (blocks server mTLS access):\n%s", serviceSection)
+	}
+}
+
+func TestPushWithTransportRefusesNilAndClientConfigLoadsTLS13(t *testing.T) {
+	t.Parallel()
+	if _, err := registry.PushWithTransport(t.Context(), nil, registry.Name, "acme/prod/shop/web", nil, nil); err == nil {
+		t.Fatal("expected PushWithTransport(nil transport) to fail closed")
+	}
+	pki, err := registry.GeneratePKI(netip.MustParseAddr("10.0.0.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pki.AdminTLS().ClientConfig()
+	if err != nil {
+		t.Fatalf("ClientConfig: %v", err)
+	}
+	if cfg.MinVersion != 0x0304 || len(cfg.Certificates) != 1 || cfg.RootCAs == nil {
+		t.Fatalf("unexpected ClientConfig: minVersion=%x certs=%d roots=%v", cfg.MinVersion, len(cfg.Certificates), cfg.RootCAs != nil)
 	}
 }
 
@@ -221,7 +239,6 @@ func TestZotServiceUnitUsesLoadCredentialAndIsolatesKeys(t *testing.T) {
 	for _, want := range []string{
 		"DynamicUser=yes",
 		"StateDirectory=zot",
-		"IPAddressDeny=10.42.0.0/16",
 		"LoadCredential=ca.crt:/etc/moostack/zot/ca.crt",
 		"LoadCredential=server.crt:/etc/moostack/zot/server.crt",
 		"LoadCredential=server.key:/etc/moostack/zot/server.key",

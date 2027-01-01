@@ -10,121 +10,6 @@ metadata:
   name: server
   namespace: moostack-system
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: server
-    app.kubernetes.io/part-of: moostack
-    app.kubernetes.io/version: v0.1.0
-  name: server
-rules:
-  - apiGroups:
-      - ""
-    resources:
-      - pods
-      - namespaces
-      - configmaps
-      - persistentvolumes
-      - persistentvolumeclaims
-    verbs:
-      - get
-      - list
-  - apiGroups:
-      - ""
-    resources:
-      - replicationcontrollers
-      - nodes
-    verbs:
-      - list
-  - apiGroups:
-      - apps
-    resources:
-      - deployments
-      - replicasets
-      - statefulsets
-      - daemonsets
-    verbs:
-      - get
-      - list
-  - apiGroups:
-      - batch
-    resources:
-      - cronjobs
-      - jobs
-    verbs:
-      - list
-  - apiGroups:
-      - networking.k8s.io
-    resources:
-      - ingresses
-    verbs:
-      - list
-  - apiGroups:
-      - storage.k8s.io
-    resources:
-      - storageclasses
-      - csidrivers
-      - volumeattachments
-    verbs:
-      - get
-      - list
-  - apiGroups:
-      - apiregistration.k8s.io
-    resources:
-      - apiservices
-    verbs:
-      - get
-  - apiGroups:
-      - cert-manager.io
-    resources:
-      - clusterissuers
-      - certificates
-    verbs:
-      - get
-  - apiGroups:
-      - ""
-    resources:
-      - pods/log
-    verbs:
-      - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: system
-    app.kubernetes.io/part-of: moostack
-  name: moostack-app-exec
-rules:
-  - apiGroups:
-      - ""
-    resources:
-      - pods/exec
-    verbs:
-      - create
-      - get
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: moostack
-    app.kubernetes.io/name: server
-    app.kubernetes.io/part-of: moostack
-    app.kubernetes.io/version: v0.1.0
-  name: server
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: server
-subjects:
-  - kind: ServiceAccount
-    name: server
-    namespace: moostack-system
----
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -173,6 +58,8 @@ spec:
           ports:
             - containerPort: 8080
               name: http
+            - containerPort: 8081
+              name: builder
           readinessProbe:
             httpGet:
               path: /api/v1/healthz
@@ -183,11 +70,16 @@ spec:
               drop:
                 - ALL
             readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
           volumeMounts:
             - mountPath: /run/server
               name: run
             - mountPath: /var/lib/moostack
               name: data
+            - mountPath: /run/registry
+              name: registry
+              readOnly: true
       nodeSelector:
         node-role.kubernetes.io/control-plane: "true"
       securityContext:
@@ -205,6 +97,11 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: server-data
+        - name: registry
+          secret:
+            defaultMode: 256
+            optional: true
+            secretName: registry-credentials
 ---
 apiVersion: v1
 kind: Service
@@ -221,6 +118,9 @@ spec:
     - name: http
       port: 80
       targetPort: http
+    - name: builder
+      port: 8081
+      targetPort: builder
   selector:
     app.kubernetes.io/name: server
 ---

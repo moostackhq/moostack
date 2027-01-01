@@ -23,8 +23,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -44,13 +47,17 @@ import (
 	"github.com/moostackhq/moostack/internal/apiclient"
 	"github.com/moostackhq/moostack/internal/auth"
 	"github.com/moostackhq/moostack/internal/buildinfo"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/hostkeys"
 	"github.com/moostackhq/moostack/internal/server"
 	"github.com/moostackhq/moostack/internal/model"
 	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/orchestrator/orchestratortest"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/sshclient"
+	"github.com/moostackhq/moostack/internal/store"
+	"github.com/moostackhq/moostack/internal/store/sqlite"
 )
 
 func testHostKey(t testing.TB) ssh.PublicKey {
@@ -76,6 +83,7 @@ type fakeCluster struct {
 	nodes                                                       map[string]fakeClusterNode
 	apps                                                        map[string]map[string]bool
 	orch                                                        *fakeOrchestrator
+	stateStore                                                  *sqlite.Store
 	locked                                                      bool
 	lock                                                        *fakeLock
 	runs                                                        []string
@@ -182,8 +190,23 @@ func (o *fakeOrchestrator) sync() {
 		}
 		delete(want, n.Name)
 	}
-	for name := range want {
-		o.Fake.AddNode(ctx, orchestratortest.Host{}, model.Node{Name: name}, silent)
+	for name, fn := range want {
+		mn := model.Node{
+			Name:         name,
+			ControlPlane: fn.controlPlane,
+			Architecture: fn.arch,
+		}
+		if fn.ip != "" {
+			if a, err := netip.ParseAddr(fn.ip); err == nil {
+				mn.PrivateAddress = a
+			}
+		}
+		if fn.publicIP != "" {
+			if a, err := netip.ParseAddr(fn.publicIP); err == nil {
+				mn.PublicAddress = a
+			}
+		}
+		o.Fake.AddNode(ctx, orchestratortest.Host{}, mn, silent)
 	}
 }
 
@@ -269,7 +292,11 @@ func (o *fakeOrchestrator) AddNode(ctx context.Context, host orchestrator.Host, 
 	o.c.mu.Lock()
 	defer o.c.mu.Unlock()
 	h.k3s, h.server, h.version, h.nodeName = true, n.ControlPlane, defaultEngine().Version, n.Name
-	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), arch: n.Architecture, controlPlane: n.ControlPlane}
+	pubIP := ""
+	if n.PublicAddress.IsValid() {
+		pubIP = n.PublicAddress.String()
+	}
+	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), publicIP: pubIP, arch: n.Architecture, controlPlane: n.ControlPlane}
 	o.added[n.Name] = n
 	return nil
 }
@@ -310,6 +337,7 @@ func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orc
 		}
 		step(p)
 		if p.Item != "" && o.onItem != nil {
+			time.Sleep(30 * time.Millisecond)
 			o.onItem()
 		}
 		if failed = o.failRemovalAt[s]; failed != nil {
@@ -341,14 +369,29 @@ func (o *fakeOrchestrator) RemoveNode(ctx context.Context, name string, host orc
 
 func (o *fakeOrchestrator) Uninstall(ctx context.Context, host orchestrator.Host, n model.Node) error {
 	o.called("Uninstall %s", n.Name)
+	if !n.ControlPlane {
+		if err := o.failRemovalAt[orchestrator.Uninstalling]; err != nil {
+			return err
+		}
+	}
 	if err := o.Fake.Uninstall(ctx, host, n); err != nil {
+		return err
+	}
+	if err := o.uninstalled(host); err != nil {
 		return err
 	}
 	if n.ControlPlane {
 		_ = o.Fake.ReconcileACME(ctx, model.ACMEConfig{}, []model.Node{{Name: n.Name, PublicAddress: netip.MustParseAddr("192.0.2.1")}}, func(orchestrator.Progress) {})
 		_ = o.Fake.ReconcileFeatures(ctx, model.ClusterFeatures{}, func(orchestrator.Progress) {})
+		o.c.mu.Lock()
+		oldStore := o.c.stateStore
+		o.c.stateStore = nil
+		o.c.mu.Unlock()
+		if oldStore != nil {
+			_ = oldStore.Close()
+		}
 	}
-	return o.uninstalled(host)
+	return nil
 }
 
 func (o *fakeOrchestrator) RunConsole(ctx context.Context, console model.ConsoleSpec, addresses []netip.Addr, tell func(orchestrator.Progress)) error {
@@ -373,6 +416,166 @@ func (o *fakeOrchestrator) RunConsole(ctx context.Context, console model.Console
 	for _, a := range addresses {
 		o.c.consoleAt = append(o.c.consoleAt, a.String())
 	}
+	if console.Image != "" {
+		o.Fake.SetServerTLSCA("-----BEGIN CERTIFICATE-----\nFAKE-SERVER-CA\n-----END CERTIFICATE-----\n")
+	}
+	return nil
+}
+
+func (o *fakeOrchestrator) JoinNode(ctx context.Context, host orchestrator.Host, n model.Node, bundle model.JoinBundle, step func(orchestrator.Progress)) error {
+	o.called("JoinNode %s", n.Name)
+	o.sync()
+	h := hostOf(host)
+	o.c.mu.Lock()
+	failInstall, failStart := h.failInstall, h.failStart
+	o.c.mu.Unlock()
+	if ctx.Err() == nil && (failInstall || failStart) {
+		step(orchestrator.Progress{Step: orchestrator.Installing})
+		step(orchestrator.Progress{Step: orchestrator.Installing, State: "downloading"})
+		if failInstall {
+			step(orchestrator.Progress{Step: orchestrator.Uninstalling})
+			return errors.New("installing k3s: exit 1: install failed")
+		}
+		step(orchestrator.Progress{Step: orchestrator.Starting})
+		step(orchestrator.Progress{Step: orchestrator.WaitingForNode})
+		step(orchestrator.Progress{Step: orchestrator.WaitingForNode, State: "not in the cluster yet"})
+		step(orchestrator.Progress{Step: orchestrator.Uninstalling})
+		return errors.New("starting k3s: exit 1: k3s-agent: token is invalid")
+	}
+	err := o.Fake.JoinNode(ctx, host, n, bundle, func(p orchestrator.Progress) {
+		s := p.Step
+		step(p)
+		if s == orchestrator.Starting && o.lingers {
+			select {
+			case <-ctx.Done():
+				o.addEnded = context.Cause(ctx)
+			case <-time.After(5 * time.Second):
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	defer o.c.mu.Unlock()
+	h.k3s, h.server, h.version, h.nodeName = true, false, defaultEngine().Version, n.Name
+	pubIP := ""
+	if n.PublicAddress.IsValid() {
+		pubIP = n.PublicAddress.String()
+	}
+	o.c.nodes[n.Name] = fakeClusterNode{ip: n.PrivateAddress.String(), publicIP: pubIP, arch: n.Architecture, controlPlane: false}
+	if bundle.RegistryTLS != nil {
+		n.RegistryTLS = bundle.RegistryTLS.Clone()
+	}
+	o.added[n.Name] = n
+	return nil
+}
+
+func (o *fakeOrchestrator) CreateJoinToken(ctx context.Context, ttl time.Duration) (model.JoinToken, error) {
+	o.called("CreateJoinToken")
+	return o.Fake.CreateJoinToken(ctx, ttl)
+}
+
+func (o *fakeOrchestrator) DeleteJoinToken(ctx context.Context, id string) error {
+	o.called("DeleteJoinToken %s", id)
+	return o.Fake.DeleteJoinToken(ctx, id)
+}
+
+func (o *fakeOrchestrator) ReconcileNodeIsolation(ctx context.Context, pending []model.Node, exclude string) error {
+	o.called("ReconcileNodeIsolation")
+	return o.Fake.ReconcileNodeIsolation(ctx, pending, exclude)
+}
+
+func (o *fakeOrchestrator) ReconcileNodeCertificates(ctx context.Context, acme model.ACMEConfig, pending model.Node, exclude string) error {
+	o.called("ReconcileNodeCertificates")
+	return o.Fake.ReconcileNodeCertificates(ctx, acme, pending, exclude)
+}
+
+func (o *fakeOrchestrator) WaitNodeReady(ctx context.Context, n model.Node, tell func(orchestrator.Progress)) error {
+	o.called("WaitNodeReady %s", n.Name)
+	o.sync()
+	return o.Fake.WaitNodeReady(ctx, n, tell)
+}
+
+func (o *fakeOrchestrator) NodeVolumes(ctx context.Context, name string) ([]string, error) {
+	o.called("NodeVolumes %s", name)
+	o.sync()
+	return o.Fake.NodeVolumes(ctx, name)
+}
+
+func (o *fakeOrchestrator) DrainNode(ctx context.Context, name string, opts orchestrator.RemoveOptions, step func(orchestrator.Progress)) error {
+	o.called("DrainNode %s", name)
+	o.sync()
+	o.c.mu.Lock()
+	o.removals[name] = opts
+	o.c.mu.Unlock()
+	var failed error
+	err := o.Fake.DrainNode(ctx, name, opts, func(p orchestrator.Progress) {
+		if failed != nil {
+			return
+		}
+		if step != nil {
+			step(p)
+		}
+		if p.Item != "" && o.onItem != nil {
+			time.Sleep(30 * time.Millisecond)
+			o.onItem()
+		}
+		if failed = o.failRemovalAt[p.Step]; failed != nil {
+			return
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if failed != nil {
+		return failed
+	}
+	o.c.mu.Lock()
+	if o.c.cordoned == nil {
+		o.c.cordoned = map[string]bool{}
+	}
+	o.c.cordoned[name] = true
+	o.c.mu.Unlock()
+	return nil
+}
+
+func (o *fakeOrchestrator) UncordonNode(ctx context.Context, name string) error {
+	o.called("UncordonNode %s", name)
+	o.sync()
+	if err := o.Fake.UncordonNode(ctx, name); err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	delete(o.c.cordoned, name)
+	o.c.mu.Unlock()
+	return nil
+}
+
+func (o *fakeOrchestrator) DeleteNode(ctx context.Context, name string, step func(orchestrator.Progress)) error {
+	o.called("DeleteNode %s", name)
+	o.sync()
+	if step != nil {
+		step(orchestrator.Progress{Step: orchestrator.Deleting})
+	}
+	if err := o.failRemovalAt[orchestrator.Deleting]; err != nil {
+		return err
+	}
+	if err := o.Fake.DeleteNode(ctx, name, nil); err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	defer o.c.mu.Unlock()
+	delete(o.c.cordoned, name)
+	if _, seen := o.removals[name]; !seen {
+		o.removals[name] = orchestrator.RemoveOptions{Unreachable: true}
+	}
+	for _, h := range o.c.hosts {
+		if h.k3s && !h.unreachable && h.nodeName == name {
+			return nil
+		}
+	}
+	delete(o.c.nodes, name)
 	return nil
 }
 
@@ -650,14 +853,15 @@ func (o *fakeOrchestrator) Nodes(ctx context.Context) ([]model.NodeState, error)
 			readiness = *n.readiness
 		}
 		s := model.NodeState{
-			Name:         name,
-			Address:      n.ip,
-			Architecture: n.arch,
-			Version:      defaultEngine().Version,
-			MemoryMiB:    1974,
-			ControlPlane: n.controlPlane,
-			Readiness:    readiness,
-			Cordoned:     n.cordoned || o.c.cordoned[name],
+			Name:          name,
+			Address:       n.ip,
+			PublicAddress: n.publicIP,
+			Architecture:  n.arch,
+			Version:       defaultEngine().Version,
+			MemoryMiB:     1974,
+			ControlPlane:  n.controlPlane,
+			Readiness:     readiness,
+			Cordoned:      n.cordoned || o.c.cordoned[name],
 		}
 		if n.noMemory {
 			s.MemoryMiB = 0
@@ -681,11 +885,11 @@ func (o *fakeOrchestrator) made(prefix string) []string {
 }
 
 type fakeClusterNode struct {
-	ip, arch     string
-	controlPlane bool
-	readiness    *model.NodeReadiness
-	cordoned     bool
-	noMemory     bool
+	ip, publicIP, arch string
+	controlPlane       bool
+	readiness          *model.NodeReadiness
+	cordoned           bool
+	noMemory           bool
 }
 
 type fakeNode struct {
@@ -925,6 +1129,8 @@ func (c *fakeCluster) registryFilesLocked() map[string]string {
 			registry.ZotServerKey:  cp.files[registry.ZotServerKey],
 			registry.ZotAdminCert:  cp.files[registry.ZotAdminCert],
 			registry.ZotAdminKey:   cp.files[registry.ZotAdminKey],
+			registry.ZotNodeCert:   cp.files[registry.ZotNodeCert],
+			registry.ZotNodeKey:    cp.files[registry.ZotNodeKey],
 		}
 	}
 	return c.lastRegistryFiles
@@ -953,6 +1159,23 @@ func (c *fakeCluster) registryTLS() registry.TLS {
 		CACert:     []byte(files[registry.ZotCACert]),
 		ClientCert: []byte(files[registry.ZotAdminCert]),
 		ClientKey:  []byte(files[registry.ZotAdminKey]),
+	}
+}
+
+func (c *fakeCluster) nodeRegistryTLS() *model.RegistryTLS {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	files := c.registryFilesLocked()
+	if len(files) == 0 {
+		return nil
+	}
+	if files[registry.ZotNodeCert] == "" || files[registry.ZotNodeKey] == "" {
+		return nil
+	}
+	return &model.RegistryTLS{
+		CACert:     []byte(files[registry.ZotCACert]),
+		ClientCert: []byte(files[registry.ZotNodeCert]),
+		ClientKey:  []byte(files[registry.ZotNodeKey]),
 	}
 }
 
@@ -1174,11 +1397,9 @@ func (f *fakeConn) Run(ctx context.Context, cmd string, _ io.Reader) (sshclient.
 			return fail(1, "cat: "+p+": No such file or directory")
 		}
 		return ok(content)
-	case cmd == AppliedCommitScript:
-		if c.commitUnread {
-			return fail(1, "cat: "+AppliedCommitFile+": Input/output error")
-		}
-		return ok(n.files[AppliedCommitFile])
+	case cmd == "rm -f "+AppliedCommitFile:
+		delete(n.files, AppliedCommitFile)
+		return ok("")
 	case strings.Contains(cmd, "zot serve"):
 		if c.zotFails {
 			return fail(1, "zot doesn't answer at 10.0.0.2:5000")
@@ -1218,23 +1439,164 @@ func (t staticTokenAuth) Authenticate(_ context.Context, r *http.Request) (auth.
 	return auth.Principal{Subject: "admin", Method: auth.MethodSSHToken}, nil
 }
 
-func inProcessAPIClient(_ context.Context, _ remote, _ clusterdir.Cluster, orch orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
+type fakeServerRegistry struct {
+	c *fakeCluster
+}
+
+func (r *fakeServerRegistry) dial(ctx context.Context, _ string) (net.Conn, error) {
+	r.c.mu.Lock()
+	addr := r.c.registry
+	r.c.mu.Unlock()
+	if addr == "" {
+		return nil, errors.New("fake cluster has no registry listening")
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+}
+
+func (r *fakeServerRegistry) ProxyHandler() http.Handler {
+	target := &url.URL{Scheme: "https", Host: r.c.registryHost()}
+	tr := r.c.registryTransport()
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
+		},
+		Transport:     tr,
+		FlushInterval: -1,
+	}
+}
+
+func (r *fakeServerRegistry) TagLive(ctx context.Context, repo, digest string) error {
+	return registry.Tag(ctx, r.c.registryHost(), repo, digest, "live", r.dial, r.c.registryTLS())
+}
+
+func (r *fakeServerRegistry) PushedUnder(ctx context.Context, prefix string) ([]registry.Pushed, error) {
+	return registry.PushedUnder(ctx, r.c.registryHost(), prefix, r.dial, r.c.registryTLS())
+}
+
+func (r *fakeServerRegistry) RemovePushed(ctx context.Context, pushed []registry.Pushed) error {
+	return registry.RemovePushed(ctx, r.c.registryHost(), pushed, r.dial, r.c.registryTLS())
+}
+func (r *fakeServerRegistry) NodePullTLS() (string, *model.RegistryTLS) {
+	if r.c == nil {
+		return "", nil
+	}
+	return r.c.registryHost(), r.c.nodeRegistryTLS()
+}
+
+func (c *fakeCluster) ensureStateStore(ctx context.Context, cl clusterdir.Cluster) (*sqlite.Store, error) {
+	c.mu.Lock()
+	st := c.stateStore
+	if st == nil {
+		opened, err := sqlite.Open(context.Background(), filepath.Join(c.t.TempDir(), "server.db"))
+		if err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.stateStore = opened
+		c.t.Cleanup(func() { _ = opened.Close() })
+		st = opened
+	}
+	c.mu.Unlock()
+
+	cur, err := st.GetClusterState(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		live, _ := c.orch.Fake.ClusterState(ctx)
+		defStorage := cl.Storage.EffectiveDefault()
+		if defStorage != "local" {
+			foundLive := false
+			for _, ps := range live.Storage {
+				for _, b := range ps.Backends {
+					if b.Name == defStorage {
+						foundLive = true
+					}
+				}
+			}
+			if !foundLive {
+				defStorage = "local"
+			}
+		}
+		_, err = st.PutClusterState(ctx, store.ClusterRecord{
+			Ref: cl.Ref,
+			Engine: store.EngineSpec{
+				Type:    cl.Engine.Type,
+				Version: cl.Engine.Version,
+			},
+			Domain:   live.Domain,
+			ACME:     live.ACME,
+			Features: live.Features,
+			Storage: store.ClusterStorage{
+				Default: defStorage,
+			},
+			UpdatedAt: time.Now().UTC(),
+		}, 0)
+		return st, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cur.Source == "" {
+		live, _ := c.orch.Fake.ClusterState(ctx)
+		wantDef := cl.Storage.EffectiveDefault()
+		if wantDef != "local" {
+			foundLive := false
+			for _, ps := range live.Storage {
+				for _, b := range ps.Backends {
+					if b.Name == wantDef {
+						foundLive = true
+					}
+				}
+			}
+			if !foundLive {
+				wantDef = "local"
+			}
+		}
+		if cur.Domain != live.Domain || cur.Storage.Default != wantDef {
+			cur.Domain = live.Domain
+			cur.Storage.Default = wantDef
+			cur.UpdatedAt = time.Now().UTC()
+			if _, err := st.PutClusterState(ctx, cur, cur.Revision); err != nil && !errors.Is(err, store.ErrRevisionMismatch) {
+				return nil, err
+			}
+		}
+	}
+	return st, nil
+}
+
+func (c *fakeCluster) inProcessAPIClient(ctx context.Context, _ remote, cl clusterdir.Cluster, orch orchestrator.Orchestrator) (*apiclient.Client, func(), error) {
 	const testTok = "mst_inprocess_test_token"
-	srv := server.NewWithAuthenticator(server.NewService(orch, nil), nil, staticTokenAuth(testTok))
+	st, err := c.ensureStateStore(ctx, cl)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	var opts []server.ServiceOption
+	c.mu.Lock()
+	hasReg := len(c.registryFilesLocked()) > 0
+	c.mu.Unlock()
+	if hasReg {
+		opts = append(opts, server.WithRegistry(&fakeServerRegistry{c: c}))
+	}
+	svc := server.NewServiceWithOptions(orch, st, "boot-fake-cli", opts...)
+	srv := server.NewWithAuthenticator(svc, nil, staticTokenAuth(testTok))
 	ts := httptest.NewServer(srv)
 	client, err := apiclient.NewWithHTTPClient(ts.URL, testTok, ts.Client(), nil)
 	if err != nil {
 		ts.Close()
+		svc.Shutdown(context.Background())
+		srv.Wait()
 		return nil, func() {}, err
 	}
 	return client, func() {
 		ts.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		svc.Shutdown(shutCtx)
 		srv.Wait()
 	}, nil
 }
 
 func fakeEnvFor(c *fakeCluster, home string, out *bytes.Buffer) Env {
-	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, APIClient: inProcessAPIClient, Lookup: c.lookup}
+	return Env{Home: home, ConfigDir: home + "/.config", CacheDir: home + "/.cache", LocalUser: "op", Stdout: out, Stderr: out, Root: home + "/clusters", Connect: c.connect, Exit: func(int) {}, Release: c.release, ReleaseSet: c.releaseSet, BuildInfo: c.buildInfo, Orchestrator: c.orchestrator, APIClient: c.inProcessAPIClient, Lookup: c.lookup}
 }
 
 func (c *fakeCluster) ingress(addr string) net.Conn {
@@ -1315,4 +1677,127 @@ func (c *fakeCluster) dropLock() {
 	lock := c.lock
 	c.mu.Unlock()
 	lock.Close()
+}
+
+func headOf(t testing.TB, home string) string {
+	t.Helper()
+	return git(t, prodDir(t, home).Path, "rev-parse", "HEAD")
+}
+
+func withRemote(t testing.TB, c *fakeCluster, home string) string {
+	t.Helper()
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	git(t, home, "init", "--bare", "--quiet", "--initial-branch=main", remote)
+	mustRun(t, c, home, "cluster", "remote", remote)
+	return remote
+}
+
+func prodWithANode(t testing.TB) (*fakeCluster, string) {
+	t.Helper()
+	c, home := fakeProd(t)
+	mustRun(t, c, home, "cluster", "node-add", "root@h1")
+	c.dns["console.c1.example.com"] = []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	return c, home
+}
+
+func setClusterDomain(t testing.TB, ctx context.Context, c *fakeCluster, home, domain string) (stdout, stderr string, err error) {
+	t.Helper()
+	d := prodDir(t, home)
+	if err := d.SetDomain(domain); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	env := fakeEnvFor(c, home, &out)
+	env.Stderr = &errOut
+	err = New(env).Run(ctx, []string{"mooctl", "-c", "prod", "cluster", "apply", "-y"})
+	return out.String(), errOut.String(), err
+}
+
+func testCPPin(t testing.TB, home, ref string) (hostkeys.ControlPlanePin, bool) {
+	t.Helper()
+	st, err := hostkeys.Load(home + "/.config")
+	if err != nil {
+		t.Fatalf("hostkeys.Load: %v", err)
+	}
+	return st.Lookup(ref)
+}
+
+func testServerState(t testing.TB, c *fakeCluster, home string) (cluster.State, bool) {
+	t.Helper()
+	d := prodDir(t, home)
+	c.mu.Lock()
+	st := c.stateStore
+	c.mu.Unlock()
+	var rec *store.ClusterRecord
+	var nodeRecs []store.NodeRecord
+	if st != nil {
+		if r, err := st.GetClusterState(context.Background()); err == nil {
+			rec = &r
+		}
+		if ns, err := st.ListNodes(context.Background()); err == nil {
+			nodeRecs = ns
+		}
+	}
+	liveNodes, _ := c.orch.Nodes(context.Background())
+	liveState, _ := c.orch.ClusterState(context.Background())
+	pin, hasPin := testCPPin(t, home, d.Cluster.Ref)
+	var pinPtr *hostkeys.ControlPlanePin
+	if hasPin {
+		pinPtr = &pin
+	}
+	return cluster.StateFromServer(rec, nodeRecs, liveNodes, liveState, pinPtr)
+}
+
+func testServerNode(t testing.TB, c *fakeCluster, home, name string) (cluster.Node, bool) {
+	t.Helper()
+	st, ok := testServerState(t, c, home)
+	if !ok {
+		return cluster.Node{}, false
+	}
+	for _, n := range st.Nodes {
+		if n.Name == name {
+			return n, true
+		}
+	}
+	return cluster.Node{}, false
+}
+
+func testMutateServerState(t testing.TB, c *fakeCluster, home string, fn func(*store.ClusterRecord)) {
+	t.Helper()
+	d := prodDir(t, home)
+	st, err := c.ensureStateStore(context.Background(), d.Cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.GetClusterState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn(&rec)
+	rec.UpdatedAt = time.Now().UTC()
+	if _, err := st.PutClusterState(context.Background(), rec, rec.Revision); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func unchanged(t testing.TB, c *fakeCluster, home, head string) {
+	t.Helper()
+	d := prodDir(t, home)
+	if d.Cluster.Domain != "" {
+		t.Errorf("the cluster file holds the domain %q", d.Cluster.Domain)
+	}
+	if got := git(t, d.Path, "rev-parse", "HEAD"); got != head {
+		t.Errorf("the cluster directory is at %s (%s), want it left at %s", got, git(t, d.Path, "log", "-1", "--format=%s"), head)
+	}
+	if status := git(t, d.Path, "status", "--porcelain"); status != "" {
+		t.Errorf("the cluster directory has changes that aren't committed:\n%s", status)
+	}
+	if host := c.orch.Fake.ConsoleHost(); host != "" {
+		t.Errorf("the console is served at %q", host)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.locked {
+		t.Error("the operation lock is held")
+	}
 }

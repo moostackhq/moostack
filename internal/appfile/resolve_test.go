@@ -138,7 +138,7 @@ proxy:
 		}
 
 		if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil ||
-			!strings.Contains(err.Error(), "mooctl cluster domain") ||
+			!strings.Contains(err.Error(), "mooctl cluster apply") ||
 			!strings.Contains(err.Error(), `${proxy.site.host}`) {
 			t.Errorf("Resolve without domain = %v, want missing cluster domain refusal", err)
 		}
@@ -557,7 +557,7 @@ proxy:
 			t.Fatalf("AppForCheck: %v", err)
 		}
 		_, err = spec.Resolve(appfile.ResolveInput{Domain: "", Secrets: nil})
-		if err == nil || !strings.Contains(err.Error(), `containers: web: env: WEBHOOK: "${proxy.site.host}" needs a cluster domain; set one with mooctl cluster domain`) {
+		if err == nil || !strings.Contains(err.Error(), `containers: web: env: WEBHOOK: "${proxy.site.host}" needs a cluster domain; set domain in cluster.yaml and run mooctl cluster apply`) {
 			t.Fatalf("Resolve(Domain=\"\", Secrets=nil) = %v, want missing domain refusal naming WEBHOOK", err)
 		}
 		pre, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com", Secrets: nil})
@@ -628,7 +628,7 @@ proxy:
 		if checkApp.Containers[0].Healthcheck.Host != "" {
 			t.Errorf("offline healthcheck host = %q, want empty", checkApp.Containers[0].Healthcheck.Host)
 		}
-		if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: host:") || !strings.Contains(err.Error(), "mooctl cluster domain") {
+		if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), "containers: web: healthcheck: host:") || !strings.Contains(err.Error(), "mooctl cluster apply") {
 			t.Errorf("Resolve without domain = %v, want missing domain error on healthcheck: host", err)
 		}
 		if _, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com"}); err == nil || !strings.Contains(err.Error(), `containers: web: healthcheck: host: "https://shop-site.c1.example.com" isn't a host name`) {
@@ -670,8 +670,8 @@ proxy:
 				if _, err := spec.AppForCheck(nil, nil); err != nil {
 					t.Fatalf("AppForCheck: %v", err)
 				}
-				if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), tc.wantField) || !strings.Contains(err.Error(), "mooctl cluster domain") {
-					t.Errorf("Resolve without domain = %v, want %q and mooctl cluster domain", err, tc.wantField)
+				if _, err := spec.Resolve(appfile.ResolveInput{Domain: ""}); err == nil || !strings.Contains(err.Error(), tc.wantField) || !strings.Contains(err.Error(), "mooctl cluster apply") {
+					t.Errorf("Resolve without domain = %v, want %q and mooctl cluster apply", err, tc.wantField)
 				}
 				if _, err := spec.Resolve(appfile.ResolveInput{Domain: "c1.example.com"}); err != nil {
 					t.Errorf("Resolve with domain = %v, want nil", err)

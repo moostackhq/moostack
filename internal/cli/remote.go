@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/sshclient"
 	"github.com/moostackhq/moostack/internal/sshconfig"
 )
@@ -61,7 +61,7 @@ func connect(ctx context.Context, env Env, target string, hostKey ssh.PublicKey)
 	return sshRemote{c}, hostKey, nil
 }
 
-func dialNode(ctx context.Context, env Env, n clusterdir.Node) (remote, error) {
+func dialNode(ctx context.Context, env Env, n cluster.Node) (remote, error) {
 	r, _, err := connect(ctx, env, n.Target, n.HostKey)
 	if err != nil {
 		if ctx.Err() != nil {

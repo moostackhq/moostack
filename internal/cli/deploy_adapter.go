@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -15,96 +14,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 
-	"github.com/urfave/cli/v3"
-	"golang.org/x/crypto/ssh"
-
 	"github.com/moostackhq/moostack/internal/buildx"
-	"github.com/moostackhq/moostack/internal/clusterdir"
+	"github.com/moostackhq/moostack/internal/cluster"
 	"github.com/moostackhq/moostack/internal/defaults"
 	"github.com/moostackhq/moostack/internal/deploy"
-	"github.com/moostackhq/moostack/internal/orchestrator"
 	"github.com/moostackhq/moostack/internal/registry"
 	"github.com/moostackhq/moostack/internal/secretstore"
 	"github.com/moostackhq/moostack/internal/tui"
 )
-
-func newAppDeployer(env Env, cmd *cli.Command) (*deploy.Deployer, error) {
-	return deploy.New(deploy.Deps{
-		Orchestrator: deployOrchestratorFactory(env),
-		Hosts:        cliDeployDialer{env: env},
-		Sync:         cliDeploySync{},
-		Secrets:      cliDeploySecretStore{env: env, cmd: cmd},
-		Builder:      cliImageBuilder{env: env},
-	})
-}
-
-type cliDeployHost struct {
-	r remote
-}
-
-func (h cliDeployHost) Run(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
-	return orchestratorHost{h.r}.Run(ctx, cmd, stdin)
-}
-
-func (h cliDeployHost) RunStoppable(ctx context.Context, cmd string) (string, error) {
-	return orchestratorHost{h.r}.RunStoppable(ctx, cmd)
-}
-
-func (h cliDeployHost) Upload(ctx context.Context, file string, r io.Reader, mode fs.FileMode) error {
-	return orchestratorHost{h.r}.Upload(ctx, file, r, mode)
-}
-
-func (h cliDeployHost) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
-	return h.r.DialTCP(ctx, addr)
-}
-
-func (h cliDeployHost) Lock(ctx context.Context) (deploy.Lock, error) {
-	return h.r.Lock(ctx)
-}
-
-func (h cliDeployHost) Close() error {
-	return h.r.Close()
-}
-
-type cliDeployDialer struct {
-	env Env
-}
-
-func (d cliDeployDialer) Dial(ctx context.Context, target string, pinnedKey ssh.PublicKey) (deploy.Host, error) {
-	r, _, err := connect(ctx, d.env, target, pinnedKey)
-	if err != nil {
-		return nil, err
-	}
-	return cliDeployHost{r: r}, nil
-}
-
-type cliDeploySync struct{}
-
-func (cliDeploySync) Sync(ctx context.Context, dir string) error {
-	return updateFromRemote(ctx, dir)
-}
-
-type cliDeploySecretStore struct {
-	env Env
-	cmd *cli.Command
-}
-
-func (s cliDeploySecretStore) ValidateKeyOptions() error {
-	return keyOptions(s.env, s.cmd, nil, nil).Validate()
-}
-
-func (s cliDeploySecretStore) Unlock(path string) (deploy.UnlockedSecretStore, error) {
-	t, closeTerminal := openTerminal(s.env)
-	defer closeTerminal()
-	store, err := secretstore.Unlock(path, keyOptions(s.env, s.cmd, t, nil))
-	if err != nil {
-		return nil, err
-	}
-	return &cliUnlockedSecretStore{store: store}, nil
-}
 
 const buildDirPrefix = "mooctl-build-"
 
@@ -249,160 +168,8 @@ func railpackPlan(ctx context.Context, env Env, dir, tmp string) (string, map[st
 	return plan, map[string]string{"BUILDKIT_SYNTAX": frontend}, nil
 }
 
-func registryAddr(cp clusterdir.Node) string {
+func registryAddr(cp cluster.Node) string {
 	return net.JoinHostPort(cp.PrivateAddress.Unmap().WithZone("").String(), strconv.Itoa(registry.Port))
-}
-
-func deployEventAdapter(r *tui.Report) func(deploy.Event) {
-	var mu sync.Mutex
-	var currentStep *tui.Step
-	var currentKind deploy.StepKind
-	var directOn func(orchestrator.Progress)
-	var orchTell func(orchestrator.Progress)
-	var orchEnd func(error)
-	var orchActive bool
-
-	resetOrch := func() {
-		orchTell = nil
-		orchEnd = nil
-		orchActive = false
-	}
-
-	stepTitleForOrch := func(kind deploy.StepKind, subject string) func(orchestrator.Step) string {
-		switch kind {
-		case deploy.StepDeploy:
-			return func(step orchestrator.Step) string {
-				switch step {
-				case orchestrator.WaitingForCluster:
-					return "Waiting for the cluster to be ready for apps"
-				case orchestrator.Applying:
-					return "Applying " + subject
-				case orchestrator.RollingBack:
-					return "Rolling back " + subject
-				}
-				return "Waiting for " + subject + " to be ready"
-			}
-		case deploy.StepCertificates:
-			return func(orchestrator.Step) string {
-				return "Waiting for certificates"
-			}
-		default:
-			return func(orchestrator.Step) string { return "Working" }
-		}
-	}
-
-	return func(e deploy.Event) {
-		mu.Lock()
-		defer mu.Unlock()
-
-		switch e.Kind {
-		case deploy.EventSay:
-			r.Say("%s", e.Message)
-
-		case deploy.EventWarn:
-			if e.Message != "" {
-				r.Warn("%s", e.Message)
-			}
-
-		case deploy.EventStepStart:
-			if orchActive {
-				orchEnd(nil)
-				resetOrch()
-			}
-			if currentStep != nil {
-				currentStep.Done()
-				currentStep = nil
-				directOn = nil
-			}
-			currentStep = r.Step(e.Label)
-			currentKind = e.Step
-			if e.Step == deploy.StepRemove {
-				directOn = tellingOn(currentStep)
-			} else {
-				directOn = nil
-			}
-
-		case deploy.EventStepState:
-			if currentStep != nil {
-				currentStep.State("%s", e.State)
-			}
-
-		case deploy.EventStepProgress:
-			if currentStep != nil {
-				currentStep.Progress(e.Complete, e.Total)
-			}
-
-		case deploy.EventStepOutput:
-			if currentStep != nil && len(e.Output) > 0 {
-				_, _ = currentStep.Output().Write(e.Output)
-			}
-
-		case deploy.EventOrchProgress:
-			p := orchestrator.Progress{
-				Step:    e.OrchStep,
-				Item:    e.Item,
-				State:   e.State,
-				Outcome: e.Outcome,
-			}
-			if e.Step == deploy.StepRemove {
-				if directOn != nil {
-					directOn(p)
-				}
-				return
-			}
-			if currentStep != nil {
-				currentStep.Done()
-				currentStep = nil
-				directOn = nil
-			}
-			if orchActive && currentKind != e.Step {
-				orchEnd(nil)
-				resetOrch()
-			}
-			if !orchActive {
-				orchTell, orchEnd = telling(r, stepTitleForOrch(e.Step, e.Subject))
-				currentKind = e.Step
-				orchActive = true
-			}
-			orchTell(p)
-
-		case deploy.EventStepDone:
-			if orchActive && currentKind == e.Step {
-				orchEnd(nil)
-				resetOrch()
-				return
-			}
-			if currentStep != nil {
-				currentStep.Done()
-				currentStep = nil
-				directOn = nil
-			}
-
-		case deploy.EventStepFail:
-			if orchActive && currentKind == e.Step {
-				orchEnd(cmp.Or(e.Err, errors.New("failed")))
-				resetOrch()
-				return
-			}
-			if currentStep != nil {
-				currentStep.Fail()
-				currentStep = nil
-				directOn = nil
-			}
-
-		case deploy.EventStepInterrupt:
-			if orchActive && currentKind == e.Step {
-				orchEnd(cmp.Or(e.Err, errors.New("interrupted")))
-				resetOrch()
-				return
-			}
-			if currentStep != nil {
-				currentStep.Interrupt()
-				currentStep = nil
-				directOn = nil
-			}
-		}
-	}
 }
 
 type noSecretStoreWrap struct {

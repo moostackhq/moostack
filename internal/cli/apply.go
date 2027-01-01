@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,34 @@ func clusterApply(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err := wantArgs(cmd, 0); err != nil {
 		return err
 	}
+	if directClient, targetLabel, ok, err := resolveDirectAPIClient(env, cmd, false); err != nil {
+		return err
+	} else if ok {
+		return runDirectClusterApply(ctx, env, cmd, directClient, targetLabel)
+	}
+	if cmd.IsSet("file") {
+		if hasExplicitClusterTarget(cmd) {
+			return errors.New("--file cannot be combined with --cluster or --dir; pass --server or rely on your saved mooctl login")
+		}
+		directClient, targetLabel, ok, err := resolveDirectAPIClient(env, cmd, true)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("--file requires --server (or a saved mooctl login)")
+		}
+		return runDirectClusterApply(ctx, env, cmd, directClient, targetLabel)
+	}
+	if !hasExplicitClusterTarget(cmd) && hasStandaloneClusterFile(env.dir()) {
+		if activeRef, aerr := activeCluster(env); aerr == nil && activeRef == "" {
+			if directClient, targetLabel, ok, err := resolveDirectAPIClient(env, cmd, true); err != nil {
+				return err
+			} else if ok {
+				return runDirectClusterApply(ctx, env, cmd, directClient, targetLabel)
+			}
+		}
+	}
+
 	r := newReport(env)
 	defer r.Close()
 	ctx, stop := interrupt.Context(ctx, func(code int) {
@@ -41,6 +70,17 @@ func clusterApply(ctx context.Context, env Env, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	pin, hasPin, err := lookupControlPlanePin(env, d.Cluster.Ref)
+	if err != nil {
+		return err
+	}
+	if hasPin && !cmd.Bool("unreachable") && !cmd.Bool("lose-volumes") {
+		handled, err := trySSHServerClusterApply(ctx, env, cmd, r, d, pin)
+		if handled {
+			return err
+		}
+	}
+
 	rec, err := newClusterReconciler(env, newCLIClusterSecretStore(env, cmd, nil, nil))
 	if err != nil {
 		return err
@@ -56,7 +96,35 @@ func clusterApply(ctx context.Context, env Env, cmd *cli.Command) error {
 		cluster.LoseVolumes(cmd.Bool("lose-volumes")),
 	)
 	if err != nil {
-		return formatClusterError(err)
+		if !hasPin && strings.Contains(err.Error(), "already") {
+			if _, declCP, hasDecl := d.Cluster.ControlPlane(); hasDecl && declCP.Target != "" {
+				if _, ok, pinErr := resolveControlPlaneSSH(ctx, env, d, true); pinErr != nil {
+					return pinErr
+				} else if ok {
+					pin, hasPin, err = lookupControlPlanePin(env, d.Cluster.Ref)
+					if err != nil {
+						return err
+					}
+					if hasPin && !cmd.Bool("unreachable") && !cmd.Bool("lose-volumes") {
+						handled, serr := trySSHServerClusterApply(ctx, env, cmd, r, d, pin)
+						if handled {
+							return serr
+						}
+					}
+					plan, err = rec.Plan(
+						ctx,
+						d.Path,
+						tell,
+						cluster.DryRun(dryRun),
+						cluster.Unreachable(cmd.Bool("unreachable")),
+						cluster.LoseVolumes(cmd.Bool("lose-volumes")),
+					)
+				}
+			}
+		}
+		if err != nil {
+			return formatClusterError(err)
+		}
 	}
 	if plan.IsNoOp() {
 		for _, w := range plan.Warnings {

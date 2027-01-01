@@ -47,6 +47,184 @@ func hcloudDriverImage(version string) string {
 
 type hetznerStorageDriver struct{}
 
+func (hetznerStorageDriver) Day0Permissions() storageDay0Permissions {
+	ctrlCR := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRole",
+		"metadata": map[string]any{
+			"name":   hcloudControllerName,
+			"labels": systemLabels(partSystem),
+		},
+		"rules": []any{
+			map[string]any{
+				"apiGroups": []any{""},
+				"resources": []any{"events"},
+				"verbs":     []any{"get", "list", "watch", "create", "update", "patch"},
+			},
+			map[string]any{
+				"apiGroups": []any{""},
+				"resources": []any{"persistentvolumes"},
+				"verbs":     []any{"get", "list", "watch", "create", "delete", "patch"},
+			},
+			map[string]any{
+				"apiGroups": []any{""},
+				"resources": []any{"persistentvolumeclaims"},
+				"verbs":     []any{"get", "list", "watch", "update"},
+			},
+			map[string]any{
+				"apiGroups": []any{""},
+				"resources": []any{"persistentvolumeclaims/status"},
+				"verbs":     []any{"patch"},
+			},
+			map[string]any{
+				"apiGroups": []any{""},
+				"resources": []any{"nodes"},
+				"verbs":     []any{"get", "list", "watch"},
+			},
+			map[string]any{
+				"apiGroups": []any{""},
+				"resources": []any{"pods"},
+				"verbs":     []any{"get", "list", "watch"},
+			},
+			map[string]any{
+				"apiGroups": []any{"storage.k8s.io"},
+				"resources": []any{"storageclasses", "csinodes", "volumeattributesclasses"},
+				"verbs":     []any{"get", "list", "watch"},
+			},
+			map[string]any{
+				"apiGroups": []any{"storage.k8s.io"},
+				"resources": []any{"volumeattachments"},
+				"verbs":     []any{"get", "list", "watch", "patch"},
+			},
+			map[string]any{
+				"apiGroups": []any{"storage.k8s.io"},
+				"resources": []any{"volumeattachments/status"},
+				"verbs":     []any{"patch"},
+			},
+		},
+	}}
+
+	nodeValidExpr := `request.operation == 'DELETE' || !variables.isHCloudNodeDS || (` +
+		`variables.podSpec.?serviceAccountName.orValue('') == 'hcloud-csi-node' && ` +
+		`size(variables.podSpec.containers) == 3 && ` +
+		`variables.podSpec.containers.all(c, ` +
+		`(c.name == 'hcloud-csi-driver' && ` +
+		`c.image.matches('^docker\\.io/hetznercloud/hcloud-csi-driver:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`c.?command.orValue([]) == ['/bin/hcloud-csi-driver', '-node'] && ` +
+		`size(c.?args.orValue([])) == 0 && ` +
+		`c.?env.orValue([]).all(e, (e.name in ['CSI_ENDPOINT', 'ENABLE_METRICS']) && !has(e.valueFrom)) && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath in ['/var/lib/kubelet', '/csi', '/dev'])` +
+		`) || ` +
+		`(c.name == 'csi-node-driver-registrar' && ` +
+		`c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-node-driver-registrar:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`size(c.?command.orValue([])) == 0 && ` +
+		`c.?args.orValue([]) == ['--csi-address=/csi/socket', '--kubelet-registration-path=/var/lib/kubelet/plugins/csi.hetzner.cloud/socket'] && ` +
+		`size(c.?env.orValue([])) == 0 && ` +
+		`!c.?securityContext.?privileged.orValue(false) && ` +
+		`size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath in ['/csi', '/registration'])` +
+		`) || ` +
+		`(c.name == 'liveness-probe' && ` +
+		`c.image.matches('^registry\\.k8s\\.io/sig-storage/livenessprobe:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`size(c.?command.orValue([])) == 0 && ` +
+		`c.?args.orValue([]) == ['--csi-address=/csi/socket'] && ` +
+		`size(c.?env.orValue([])) == 0 && ` +
+		`!c.?securityContext.?privileged.orValue(false) && ` +
+		`size(c.?securityContext.?capabilities.?add.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath == '/csi')` +
+		`)) && ` +
+		`variables.podSpec.?volumes.orValue([]).all(v, has(v.hostPath) && !has(v.configMap) && !has(v.secret) && !has(v.projected) && (v.hostPath.path in [` +
+		`'/var/lib/kubelet', '/var/lib/kubelet/plugins/csi.hetzner.cloud/', '/var/lib/kubelet/plugins_registry/', '/dev'` +
+		`])))`
+
+	ctrlValidExpr := `request.operation == 'DELETE' || !variables.isHCloudCtrlDep || (` +
+		`variables.podSpec.?serviceAccountName.orValue('') == 'hcloud-csi-controller' && ` +
+		`variables.podSpec.?volumes.orValue([]).all(v, !has(v.hostPath) && !has(v.secret) && !has(v.projected) && (` +
+		`has(v.emptyDir) || (has(v.configMap) && v.configMap.name == 'hcloud-csi-ca' && (!has(v.configMap.defaultMode) || v.configMap.defaultMode <= 420)))) && ` +
+		`size(variables.podSpec.containers) == 5 && ` +
+		`variables.podSpec.containers.all(c, !c.?securityContext.?privileged.orValue(false) && !c.?securityContext.?allowPrivilegeEscalation.orValue(false) && size(c.?securityContext.?capabilities.?add.orValue([])) == 0) && ` +
+		`variables.podSpec.containers.all(c, ` +
+		`(c.name == 'hcloud-csi-driver' && ` +
+		`c.image.matches('^docker\\.io/hetznercloud/hcloud-csi-driver:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`c.?command.orValue([]) == ['/bin/hcloud-csi-driver', '-controller'] && ` +
+		`size(c.?args.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath in ['/run/csi', '/etc/ssl/certs/hcloud-ca.pem']) && ` +
+		`c.?env.orValue([]).all(e, ` +
+		`(e.name == 'HCLOUD_TOKEN' && has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && e.valueFrom.secretKeyRef.name == 'hcloud-csi-token' && e.valueFrom.secretKeyRef.key == 'token') || ` +
+		`(e.name == 'KUBE_NODE_NAME' && (!has(e.valueFrom) || (has(e.valueFrom.fieldRef) && !has(e.valueFrom.secretKeyRef)))) || ` +
+		`((e.name in ['CSI_ENDPOINT', 'ENABLE_METRICS', 'HCLOUD_ENDPOINT', 'SSL_CERT_FILE']) && !has(e.valueFrom)))` +
+		`) || ` +
+		`(c.name == 'csi-attacher' && ` +
+		`c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-attacher:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`size(c.?command.orValue([])) == 0 && ` +
+		`c.?args.orValue([]) == ['--csi-address=/run/csi/socket', '--timeout=60s'] && ` +
+		`size(c.?env.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')` +
+		`) || ` +
+		`(c.name == 'csi-resizer' && ` +
+		`c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-resizer:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`size(c.?command.orValue([])) == 0 && ` +
+		`c.?args.orValue([]) == ['--csi-address=/run/csi/socket', '--timeout=60s'] && ` +
+		`size(c.?env.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')` +
+		`) || ` +
+		`(c.name == 'csi-provisioner' && ` +
+		`c.image.matches('^registry\\.k8s\\.io/sig-storage/csi-provisioner:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`size(c.?command.orValue([])) == 0 && ` +
+		`size(c.?args.orValue([])) == 3 && ` +
+		`c.args[0] == '--csi-address=/run/csi/socket' && ` +
+		`c.args[1] == '--feature-gates=Topology=true' && ` +
+		`(c.args[2] in ['--default-fstype=ext4', '--default-fstype=xfs']) && ` +
+		`size(c.?env.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')` +
+		`) || ` +
+		`(c.name == 'liveness-probe' && ` +
+		`c.image.matches('^registry\\.k8s\\.io/sig-storage/livenessprobe:v[0-9]+\\.[0-9]+\\.[0-9]+$') && ` +
+		`size(c.?command.orValue([])) == 0 && ` +
+		`c.?args.orValue([]) == ['--csi-address=/run/csi/socket'] && ` +
+		`size(c.?env.orValue([])) == 0 && ` +
+		`c.?volumeMounts.orValue([]).all(m, m.mountPath == '/run/csi')` +
+		`)))`
+
+	return storageDay0Permissions{
+		providerName:              hetznerProviderName,
+		staticClusterRoles:        []*unstructured.Unstructured{ctrlCR},
+		bindClusterRoleNames:      []string{hcloudControllerName},
+		kubeSystemServiceAccounts: []string{hcloudControllerName, hcloudNodeName},
+		kubeSystemConfigMaps:      []string{hcloudCAConfigMapName},
+		kubeSystemConfigMapCreateCEL: []string{
+			fmt.Sprintf("(object.metadata.name == '%s' && size(object.?binaryData.orValue({})) == 0 && object.?data.orValue({}).all(k, k == 'hcloud-ca.pem'))", hcloudCAConfigMapName),
+		},
+		kubeSystemSecretNames: []string{hcloudSecretName},
+		kubeSystemSecretCreateCEL: []string{
+			fmt.Sprintf("(object.metadata.name == '%s' && object.type == 'Opaque' && has(object.data) && size(object.data) == 1 && ('token' in object.data))", hcloudSecretName),
+		},
+		kubeSystemSecretDeleteCEL: []string{
+			fmt.Sprintf("oldObject.metadata.name == '%s'", hcloudSecretName),
+		},
+		systemConfigMaps: []string{storageStateName(hetznerProviderName)},
+		csiDriverNames:   []string{hcloudCSIDriverName},
+		clusterRoleBindingClauses: []string{
+			fmt.Sprintf("(variables.targetObj.metadata.name == '%[1]s' && variables.targetObj.roleRef.name == '%[1]s' && variables.targetObj.subjects[0].name == '%[1]s')", hcloudControllerName),
+		},
+		kubeSystemWorkloads: []storageDay0WorkloadRule{
+			{
+				varName:    "isHCloudNodeDS",
+				matchExpr:  fmt.Sprintf("variables.targetObj.kind == 'DaemonSet' && variables.targetObj.metadata.name == '%s'", hcloudNodeName),
+				validExpr:  nodeValidExpr,
+				validError: hcloudNodeName + " DaemonSet violates strict structural allowlist",
+			},
+			{
+				varName:    "isHCloudCtrlDep",
+				matchExpr:  fmt.Sprintf("variables.targetObj.kind == 'Deployment' && variables.targetObj.metadata.name == '%s'", hcloudControllerName),
+				validExpr:  ctrlValidExpr,
+				validError: hcloudControllerName + " Deployment violates strict structural allowlist",
+			},
+		},
+		storageClassProvisioners: []string{hcloudCSIDriverName},
+	}
+}
+
 func (hetznerStorageDriver) Spec() model.StorageProviderSpec {
 	return model.StorageProviderSpec{
 		Name:      hetznerProviderName,
@@ -239,61 +417,6 @@ func (d hetznerStorageDriver) BuildCSIPlan(cfg model.StorageProvider) (csiPlan, 
 			"name":      hcloudNodeName,
 			"namespace": csiNamespace,
 			"labels":    commonLabels(componentNode),
-		},
-	}}
-	ctrlCR := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "rbac.authorization.k8s.io/v1",
-		"kind":       "ClusterRole",
-		"metadata": map[string]any{
-			"name":   hcloudControllerName,
-			"labels": commonLabels(componentController),
-		},
-		"rules": []any{
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"events"},
-				"verbs":     []any{"get", "list", "watch", "create", "update", "patch"},
-			},
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"persistentvolumes"},
-				"verbs":     []any{"get", "list", "watch", "create", "delete", "patch"},
-			},
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"persistentvolumeclaims"},
-				"verbs":     []any{"get", "list", "watch", "update"},
-			},
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"persistentvolumeclaims/status"},
-				"verbs":     []any{"patch"},
-			},
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"nodes"},
-				"verbs":     []any{"get", "list", "watch"},
-			},
-			map[string]any{
-				"apiGroups": []any{""},
-				"resources": []any{"pods"},
-				"verbs":     []any{"get", "list", "watch"},
-			},
-			map[string]any{
-				"apiGroups": []any{"storage.k8s.io"},
-				"resources": []any{"storageclasses", "csinodes", "volumeattributesclasses"},
-				"verbs":     []any{"get", "list", "watch"},
-			},
-			map[string]any{
-				"apiGroups": []any{"storage.k8s.io"},
-				"resources": []any{"volumeattachments"},
-				"verbs":     []any{"get", "list", "watch", "patch"},
-			},
-			map[string]any{
-				"apiGroups": []any{"storage.k8s.io"},
-				"resources": []any{"volumeattachments/status"},
-				"verbs":     []any{"patch"},
-			},
 		},
 	}}
 	ctrlCRB := &unstructured.Unstructured{Object: map[string]any{
@@ -615,7 +738,7 @@ func (d hetznerStorageDriver) BuildCSIPlan(cfg model.StorageProvider) (csiPlan, 
 		},
 	}}
 
-	objs := []*unstructured.Unstructured{ctrlSA, nodeSA, ctrlCR, ctrlCRB, secretObj}
+	objs := []*unstructured.Unstructured{ctrlSA, nodeSA, ctrlCRB, secretObj}
 	if caPEM != "" {
 		objs = append(objs, caCMObj)
 	}
@@ -647,7 +770,7 @@ func (d hetznerStorageDriver) BuildCSIPlan(cfg model.StorageProvider) (csiPlan, 
 		},
 		{
 			label: "RBAC and service accounts",
-			objs:  []*unstructured.Unstructured{ctrlCRB, ctrlCR, nodeSA, ctrlSA},
+			objs:  []*unstructured.Unstructured{ctrlCRB, nodeSA, ctrlSA},
 		},
 	}
 

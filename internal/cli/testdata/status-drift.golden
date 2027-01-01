@@ -11,12 +11,11 @@ Nodes
 No projects.
 
 Drift:
-- the cluster applied commit abababababab, which the cluster directory doesn't have: fetch it
 - node1 runs k3s v1.37.2+k3s1, the cluster directory pins v1.30.0+k3s1
 - node2 runs k3s v1.37.2+k3s1, the cluster directory pins v1.30.0+k3s1
 - node2 is a control plane on one side and not on the other
-- node2 is at 10.0.0.8 on the cluster, and at 10.0.0.3 in the cluster directory
-- node2 is arm64 on the cluster, and amd64 in the cluster directory
+- node2 is at 10.0.0.8 on the cluster, and at 10.0.0.3 in cluster state
+- node2 is arm64 on the cluster, and amd64 in cluster state
 - node3 is in the cluster directory but not on the cluster
 - stray is on prod but not in the cluster directory; remove it with mooctl -c prod cluster node-remove stray
-- engine in cluster.yaml (k3s v1.30.0+k3s1) differs from cluster.state.yaml (k3s v1.37.2+k3s1; cannot change while provisioned)
+- engine in cluster.yaml (k3s v1.30.0+k3s1) differs from cluster state (k3s v1.37.2+k3s1; cannot change while provisioned)

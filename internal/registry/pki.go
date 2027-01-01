@@ -148,6 +148,10 @@ func (t TLS) Validate() error {
 	return err
 }
 
+func (t TLS) ClientConfig() (*tls.Config, error) {
+	return t.clientConfig()
+}
+
 func (t TLS) ValidateRole(role string) error {
 	cfg, err := t.clientConfig()
 	if err != nil {

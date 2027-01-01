@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/crypto/ssh"
 
 	"github.com/moostackhq/moostack/internal/clusterdir"
 )
@@ -71,16 +70,7 @@ func TestRootIsUnderTheUserConfigDir(t *testing.T) {
 	}
 }
 
-func hostKey(t testing.TB) ssh.PublicKey {
-	t.Helper()
-	k, _, _, _, err := ssh.ParseAuthorizedKey([]byte("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbHmd8BqC8tF5oS4yqF0g6z5gzK9g3s0aFZ7y2H8U5c"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k
-}
-
-func TestNodesRoundTripControlPlaneFirst(t *testing.T) {
+func TestDeclaredControlPlaneAndInit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "default", "prod")
 	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: defaultTestEngine})
 	if err != nil {
@@ -89,46 +79,22 @@ func TestNodesRoundTripControlPlaneFirst(t *testing.T) {
 	if _, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "prod", Engine: clusterdir.Engine{Type: "k3s", Version: "v1"}}); !errors.Is(err, clusterdir.ErrExists) {
 		t.Errorf("a second Init: %v", err)
 	}
-	if _, ok, err := d.ControlPlane(); ok || err != nil {
-		t.Errorf("an empty cluster has a control plane: %v", err)
+	if _, _, ok := d.Cluster.ControlPlane(); ok {
+		t.Errorf("an empty cluster has a control plane")
 	}
-	key := hostKey(t)
-	nodes := []clusterdir.Node{
-		{Name: "node10", Target: "op@h10", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.10"), Interface: "ens10", Architecture: "arm64", MemoryMiB: 3900},
-		{Name: "node2", Target: "h2", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.3"), Interface: "ens10", PublicAddress: netip.MustParseAddr("192.0.2.10"), Architecture: "amd64", MemoryMiB: 16000},
-		{Name: "node3", Target: "h3", HostKey: key, PrivateAddress: netip.MustParseAddr("10.0.0.2"), Interface: "ens10", Architecture: "amd64", MemoryMiB: 1966, ControlPlane: true},
+	if err := d.SetDeclaredNode("node3", clusterdir.DeclaredNode{Target: "h3", ControlPlane: true, PrivateAddress: netip.MustParseAddr("10.0.0.2")}); err != nil {
+		t.Fatal(err)
 	}
-	for _, n := range nodes {
-		if err := d.WriteNode(n); err != nil {
-			t.Fatal(err)
-		}
+	if err := d.SetDeclaredNode("node2", clusterdir.DeclaredNode{Target: "h2"}); err != nil {
+		t.Fatal(err)
 	}
-	d, err = clusterdir.Open(path)
+	reopened, err := clusterdir.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := d.Nodes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	order := []string{"node3", "node2", "node10"}
-	for i, n := range got {
-		if n.Name != order[i] {
-			t.Errorf("node %d = %s, want %s", i, n.Name, order[i])
-		}
-	}
-	if n2, err := d.Node("node2"); err != nil || n2.PublicAddress != netip.MustParseAddr("192.0.2.10") || got[0].PublicAddress.IsValid() {
-		t.Errorf("node2's public address = %v, %v; node3's = %v", n2.PublicAddress, err, got[0].PublicAddress)
-	}
-	cp, ok, _ := d.ControlPlane()
-	if !ok || cp.Name != "node3" || cp.PrivateAddress != netip.MustParseAddr("10.0.0.2") || !cp.ControlPlane || string(cp.HostKey.Marshal()) != string(key.Marshal()) {
-		t.Errorf("control plane = %+v", cp)
-	}
-	if err := d.RemoveNode("node2"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Node("node2"); err == nil {
-		t.Error("a removed node is still there")
+	cpName, cp, ok := reopened.Cluster.ControlPlane()
+	if !ok || cpName != "node3" || cp.Target != "h3" || !cp.ControlPlane || cp.PrivateAddress != netip.MustParseAddr("10.0.0.2") {
+		t.Errorf("ControlPlane = (%q, %+v, %t)", cpName, cp, ok)
 	}
 }
 
@@ -155,31 +121,6 @@ func TestInitRefusesADirectoryMadeMeanwhileAndLeavesIt(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(path, "keep")); err != nil {
 		t.Error("Init touched the directory it refused")
-	}
-}
-
-func TestStateRefusesBadNodeNamesAndLinks(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "c")
-	d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: clusterdir.Engine{Type: "k3s", Version: "v1"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey(t))))
-	badState := "version: \"1.0\"\nengine:\n  type: k3s\n  version: v1\nnodes:\n  Bad_Name:\n    target: root@x\n    host_key: " + keyStr + "\n    private_address: 10.0.0.1\n"
-	if err := os.WriteFile(filepath.Join(path, clusterdir.StateFileName), []byte(badState), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Nodes(); err == nil {
-		t.Error("a state file with a bad node name was taken")
-	}
-	os.Remove(filepath.Join(path, clusterdir.StateFileName))
-	other := filepath.Join(t.TempDir(), "elsewhere.yaml")
-	os.WriteFile(other, []byte(badState), 0o644)
-	if err := os.Symlink(other, filepath.Join(path, clusterdir.StateFileName)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Nodes(); err == nil || !strings.Contains(err.Error(), "symbolic link") {
-		t.Errorf("Nodes with symlinked state = %v", err)
 	}
 }
 
@@ -728,27 +669,20 @@ func TestSetDomainThatCantWriteLeavesTheOpenDirectoryAndTheFileAsTheyWere(t *tes
 	}
 }
 
-func TestClusterAndStateFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
+func TestClusterFileRefusesUnhashableMultiDocAndEmpty(t *testing.T) {
 	validCluster := "version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n"
-	keyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey(t))))
-	validState := "version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nnodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + keyStr + "\n    private_address: 10.0.0.1\n"
-	cases := func(valid string) map[string]struct {
+	cases := map[string]struct {
 		content string
 		want    string
-	} {
-		return map[string]struct {
-			content string
-			want    string
-		}{
-			"unhashable list key": {"? [a]: x\n<<: {}\n", ""},
-			"unhashable map key":  {"? {a: b}: x\n<<: {}\n", ""},
-			"second document":     {valid + "---\n" + valid, "more than one YAML document"},
-			"trailing separator":  {valid + "---\n", "more than one YAML document"},
-			"empty":               {"", "the file is empty"},
-			"comment":             {"# comment\n", "the file is empty"},
-		}
+	}{
+		"unhashable list key": {"? [a]: x\n<<: {}\n", ""},
+		"unhashable map key":  {"? {a: b}: x\n<<: {}\n", ""},
+		"second document":     {validCluster + "---\n" + validCluster, "more than one YAML document"},
+		"trailing separator":  {validCluster + "---\n", "more than one YAML document"},
+		"empty":               {"", "the file is empty"},
+		"comment":             {"# comment\n", "the file is empty"},
 	}
-	for name, tc := range cases(validCluster) {
+	for name, tc := range cases {
 		t.Run("cluster/"+name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "c")
 			if err := os.MkdirAll(path, 0o755); err != nil {
@@ -763,48 +697,24 @@ func TestClusterAndStateFilesRefuseUnhashableMultiDocAndEmpty(t *testing.T) {
 			}
 		})
 	}
-	for name, tc := range cases(validState) {
-		t.Run("state/"+name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "c")
-			d, err := clusterdir.Init(path, clusterdir.Cluster{Ref: "c", Engine: defaultTestEngine})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(path, clusterdir.StateFileName), []byte(tc.content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			_, err = d.Nodes()
-			if err == nil || (tc.want != "" && !strings.Contains(err.Error(), tc.want)) {
-				t.Errorf("Nodes(%q) = %v, want error containing %q", tc.content, err, tc.want)
-			}
-		})
-	}
 }
 
-func FuzzOpenAndState(f *testing.F) {
-	keyStr := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(hostKey(f))))
-	for _, seed := range [][2]string{
-		{"version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n", "version: \"1.0\"\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\nnodes:\n  node1:\n    target: root@h1\n    control_plane: true\n    host_key: " + keyStr + "\n    private_address: 10.0.0.1\n"},
-		{"version: \"1.1\"\nunknown: true\n", "version: \"1.1\"\nunknown: true\n"},
-		{"? [a]: x\n<<: {}\n", "? {a: b}: x\n<<: {}\n"},
-		{"ref: c\n---\nref: d\n", ""},
-		{"a: &a\n  <<: *a\n", "a: &a\n  <<: *a\n"},
+func FuzzOpen(f *testing.F) {
+	for _, seed := range []string{
+		"version: \"1.0\"\nref: c\nengine:\n  type: k3s\n  version: v1.37.2+k3s1\n",
+		"version: \"1.1\"\nunknown: true\n",
+		"? [a]: x\n<<: {}\n",
+		"ref: c\n---\nref: d\n",
+		"a: &a\n  <<: *a\n",
 	} {
-		f.Add([]byte(seed[0]), []byte(seed[1]))
+		f.Add([]byte(seed))
 	}
-	f.Fuzz(func(t *testing.T, clusterData, stateData []byte) {
+	f.Fuzz(func(t *testing.T, clusterData []byte) {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, clusterdir.FileName), clusterData, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, clusterdir.StateFileName), stateData, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		d, err := clusterdir.Open(dir)
-		if err != nil {
-			return
-		}
-		_, _, _ = d.State()
+		_, _ = clusterdir.Open(dir)
 	})
 }
 

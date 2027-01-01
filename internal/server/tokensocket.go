@@ -148,6 +148,8 @@ func (s *Server) ServeTokens(ctx context.Context, l net.Listener) {
 
 func (s *Server) handleTokenConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	r := bufio.NewReader(io.LimitReader(conn, 64))
 	line, err := r.ReadString('\n')

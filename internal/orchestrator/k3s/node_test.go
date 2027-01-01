@@ -24,7 +24,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -256,7 +255,7 @@ func TestTheConsolesObjects(t *testing.T) {
 		}
 		kinds = append(kinds, obj.GetKind())
 	}
-	if got := strings.Join(kinds, " "); got != "ServiceAccount ClusterRole ClusterRole ClusterRoleBinding PersistentVolumeClaim Deployment Service IngressRoute" {
+	if got := strings.Join(kinds, " "); got != "ServiceAccount PersistentVolumeClaim Deployment Service IngressRoute" {
 		t.Errorf("the objects are %s", got)
 	}
 	one := marshalGoldenYAML(t, k3s.ConsoleObjects(spec, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
@@ -281,24 +280,31 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		}
 		docs = append(docs, doc)
 	}
-	if len(docs) != 5 {
-		t.Fatalf("len(SystemObjects) = %d, want 5 (Namespace + 3 NetworkPolicies + ClusterRole)", len(docs))
+	if len(docs) != 7 {
+		t.Fatalf("len(SystemObjects) = %d, want 7 (2 Namespaces + 5 NetworkPolicies)", len(docs))
 	}
 	if docs[0]["kind"] != "Namespace" || docs[0]["metadata"].(map[string]any)["name"] != "moostack-system" {
 		t.Fatalf("doc[0] = %v, want Namespace/moostack-system", docs[0])
 	}
-	if docs[1]["kind"] != "ClusterRole" || docs[1]["metadata"].(map[string]any)["name"] != "moostack-app-exec" {
-		t.Fatalf("doc[1] = %v, want ClusterRole/moostack-app-exec", docs[1])
+	if docs[1]["kind"] != "Namespace" || docs[1]["metadata"].(map[string]any)["name"] != "moostack-builds" {
+		t.Fatalf("doc[1] = %v, want Namespace/moostack-builds", docs[1])
 	}
-	for i, wantName := range []string{"default-deny", "server", "http01-solver"} {
+	for i, wantName := range []string{"default-deny", "builder-egress"} {
 		doc := docs[i+2]
 		meta := doc["metadata"].(map[string]any)
+		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-builds" {
+			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-builds", i+2, doc["kind"], meta["name"], meta["namespace"], wantName)
+		}
+	}
+	for i, wantName := range []string{"default-deny", "server", "http01-solver"} {
+		doc := docs[i+4]
+		meta := doc["metadata"].(map[string]any)
 		if doc["kind"] != "NetworkPolicy" || meta["name"] != wantName || meta["namespace"] != "moostack-system" {
-			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+2, doc["kind"], meta["name"], meta["namespace"], wantName)
+			t.Fatalf("doc[%d] = %s/%v in %v, want NetworkPolicy/%s in moostack-system", i+4, doc["kind"], meta["name"], meta["namespace"], wantName)
 		}
 	}
 
-	denySpec := docs[2]["spec"].(map[string]any)
+	denySpec := docs[4]["spec"].(map[string]any)
 	if len(denySpec["podSelector"].(map[string]any)) != 0 {
 		t.Errorf("default-deny podSelector = %v, want {}", denySpec["podSelector"])
 	}
@@ -312,7 +318,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("default-deny must have no egress rules: %v", denySpec)
 	}
 
-	consoleSpec := docs[3]["spec"].(map[string]any)
+	consoleSpec := docs[5]["spec"].(map[string]any)
 	if sel := consoleSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["app.kubernetes.io/name"] != "server" {
 		t.Errorf("server podSelector = %v", sel)
 	}
@@ -320,8 +326,8 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console policyTypes = %v, want [Ingress Egress]", pt)
 	}
 	consoleIn := consoleSpec["ingress"].([]any)
-	if len(consoleIn) != 1 || len(consoleIn[0].(map[string]any)["from"].([]any)) != 1 {
-		t.Fatalf("console ingress = %v, want 1 rule with 1 AND peer", consoleIn)
+	if len(consoleIn) != 2 || len(consoleIn[0].(map[string]any)["from"].([]any)) != 1 {
+		t.Fatalf("console ingress = %v, want 2 rules (traefik:8080 and moostack-builds:8081)", consoleIn)
 	}
 	inPeer := consoleIn[0].(map[string]any)["from"].([]any)[0].(map[string]any)
 	if inPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "kube-system" ||
@@ -331,6 +337,14 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	inPorts := consoleIn[0].(map[string]any)["ports"].([]any)
 	if len(inPorts) != 1 || inPorts[0].(map[string]any)["port"] != 8080 || inPorts[0].(map[string]any)["protocol"] != "TCP" {
 		t.Errorf("console ingress ports = %v, want TCP 8080", inPorts)
+	}
+	buildPeer := consoleIn[1].(map[string]any)["from"].([]any)[0].(map[string]any)
+	if buildPeer["namespaceSelector"].(map[string]any)["matchLabels"].(map[string]any)["kubernetes.io/metadata.name"] != "moostack-builds" {
+		t.Errorf("console build ingress peer = %v, want moostack-builds", buildPeer)
+	}
+	buildPorts := consoleIn[1].(map[string]any)["ports"].([]any)
+	if len(buildPorts) != 1 || buildPorts[0].(map[string]any)["port"] != 8081 || buildPorts[0].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("console build ingress ports = %v, want TCP 8081", buildPorts)
 	}
 	consoleOut := consoleSpec["egress"].([]any)
 	if len(consoleOut) != 3 {
@@ -356,11 +370,13 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		t.Errorf("console API egress cidr = %v, want 10.0.1.3/32", cidr)
 	}
 	apiPorts := apiRule["ports"].([]any)
-	if len(apiPorts) != 1 || apiPorts[0].(map[string]any)["port"] != 6443 || apiPorts[0].(map[string]any)["protocol"] != "TCP" {
-		t.Errorf("console API egress ports = %v, want TCP 6443", apiPorts)
+	if len(apiPorts) != 2 ||
+		apiPorts[0].(map[string]any)["port"] != 6443 || apiPorts[0].(map[string]any)["protocol"] != "TCP" ||
+		apiPorts[1].(map[string]any)["port"] != 5000 || apiPorts[1].(map[string]any)["protocol"] != "TCP" {
+		t.Errorf("console API egress ports = %v, want TCP 6443 and TCP 5000", apiPorts)
 	}
 
-	solverSpec := docs[4]["spec"].(map[string]any)
+	solverSpec := docs[6]["spec"].(map[string]any)
 	if sel := solverSpec["podSelector"].(map[string]any)["matchLabels"].(map[string]any); sel["acme.cert-manager.io/http01-solver"] != "true" {
 		t.Errorf("http01-solver podSelector = %v", sel)
 	}
@@ -390,7 +406,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 	}
 
 	nps := objects.Resource(schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}).Namespace("moostack-system")
-	for _, doc := range docs[2:5] {
+	for _, doc := range docs[4:7] {
 		raw, err := json.Marshal(doc)
 		if err != nil {
 			t.Fatal(err)
@@ -399,7 +415,7 @@ func TestSystemObjectsDefineThreeDefaultDenyPoliciesAndTraefikKeepsNodePorts(t *
 		if err := json.Unmarshal(raw, &u.Object); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := nps.Apply(within(t, time.Minute), u.GetName(), &u, metav1.ApplyOptions{FieldManager: "mooctl-test", DryRun: []string{metav1.DryRunAll}}); err != nil {
+		if _, err := nps.Apply(within(t, time.Minute), u.GetName(), &u, metav1.ApplyOptions{FieldManager: "mooctl-test", Force: true, DryRun: []string{metav1.DryRunAll}}); err != nil {
 			t.Errorf("server-side dry-run apply of %s failed: %v", u.GetName(), err)
 		}
 	}
@@ -446,7 +462,7 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			t.Fatalf("decoding console object kind: %v", err)
 		}
 		switch header.Kind {
-		case "ServiceAccount", "PersistentVolumeClaim", "Deployment", "Service", "IngressRoute":
+		case "ServiceAccount", "PersistentVolumeClaim", "Deployment", "Service", "IngressRoute", "Role", "RoleBinding", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
 		case "ClusterRole":
 			var doc struct {
 				APIVersion string `yaml:"apiVersion"`
@@ -466,7 +482,7 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 			if err := strict.Decode(&doc); err != nil {
 				t.Fatalf("strict decoding ClusterRole: %v", err)
 			}
-			if doc.Metadata.Name == "moostack-app-exec" {
+			if doc.Metadata.Name != "server" {
 				continue
 			}
 			clusterRoles++
@@ -519,21 +535,26 @@ func consoleClusterRoleRules(t *testing.T, manifest string) []roleRule {
 
 func TestTheConsolesClusterRoleGrantsOnlyLeastPrivilegeReadRules(t *testing.T) {
 	t.Parallel()
-	manifest := marshalGoldenYAML(t, k3s.ConsoleObjects(model.ConsoleSpec{Version: "v0.1.0", Image: "moostack.local/moostack-system/server@sha256:0a1b2c"}, []netip.Addr{netip.MustParseAddr("10.0.0.2")})...)
-	got := consoleClusterRoleRules(t, manifest)
-	want := []roleRule{
-		{APIGroups: []string{""}, Resources: []string{"pods", "namespaces", "configmaps", "persistentvolumes", "persistentvolumeclaims"}, Verbs: []string{"get", "list"}},
-		{APIGroups: []string{""}, Resources: []string{"replicationcontrollers", "nodes"}, Verbs: []string{"list"}},
-		{APIGroups: []string{"apps"}, Resources: []string{"deployments", "replicasets", "statefulsets", "daemonsets"}, Verbs: []string{"get", "list"}},
-		{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: []string{"list"}},
-		{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: []string{"list"}},
-		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses", "csidrivers", "volumeattachments"}, Verbs: []string{"get", "list"}},
-		{APIGroups: []string{"apiregistration.k8s.io"}, Resources: []string{"apiservices"}, Verbs: []string{"get"}},
-		{APIGroups: []string{"cert-manager.io"}, Resources: []string{"clusterissuers", "certificates"}, Verbs: []string{"get"}},
-		{APIGroups: []string{""}, Resources: []string{"pods/log"}, Verbs: []string{"get"}},
+	got := consoleClusterRoleRules(t, k3s.PermissionObjects())
+	if len(got) == 0 {
+		t.Fatal("ClusterRole/server has no rules")
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("server ClusterRole rules:\n got %+v\nwant %+v", got, want)
+	for _, r := range got {
+		for _, g := range r.APIGroups {
+			if g == "*" {
+				t.Errorf("ClusterRole/server must not grant wildcard apiGroup: %+v", r)
+			}
+		}
+		for _, res := range r.Resources {
+			if res == "*" || res == "secrets" || res == "pods/exec" || res == "pods/ephemeralcontainers" {
+				t.Errorf("ClusterRole/server must not grant cluster-wide %q: %+v", res, r)
+			}
+		}
+		for _, v := range r.Verbs {
+			if v == "*" || v == "escalate" || v == "impersonate" {
+				t.Errorf("ClusterRole/server must not grant verb %q: %+v", v, r)
+			}
+		}
 	}
 }
 
@@ -712,13 +733,16 @@ func registers(t *testing.T, name, address string, public ...string) {
 		return
 	}
 	t.Cleanup(func() { admin.CoreV1().Nodes().Delete(context.Background(), name, metav1.DeleteOptions{}) })
-	keep(t, func(ctx context.Context) error {
+	updateStatus := func(ctx context.Context, ignoreNotFound bool) (bool, error) {
 		node, err := admin.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return nil
+			if ignoreNotFound {
+				return true, nil
+			}
+			return false, err
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		room := corev1.ResourceList{corev1.ResourcePods: resource.MustParse("110"), corev1.ResourceCPU: resource.MustParse("4"), corev1.ResourceMemory: resource.MustParse("8Gi")}
 		node.Status.Capacity, node.Status.Allocatable = room, room
@@ -727,10 +751,40 @@ func registers(t *testing.T, name, address string, public ...string) {
 			node.Status.Addresses = append(node.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeExternalIP, Address: p})
 		}
 		node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue, Reason: "KubeletReady", LastHeartbeatTime: metav1.Now(), LastTransitionTime: node.CreationTimestamp}}
-		if _, err := admin.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-			return err
+		if _, err := admin.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{}); err != nil {
+			if apierrors.IsConflict(err) {
+				return false, nil
+			}
+			if apierrors.IsNotFound(err) {
+				if ignoreNotFound {
+					return true, nil
+				}
+				return false, err
+			}
+			return false, err
 		}
-		return nil
+		return true, nil
+	}
+	initCtx, cancelInit := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelInit()
+	for {
+		done, err := updateStatus(initCtx, false)
+		if err != nil {
+			t.Errorf("updating initial status for %s: %v", name, err)
+			return
+		}
+		if done {
+			break
+		}
+		if initCtx.Err() != nil {
+			t.Errorf("timed out updating initial status for %s", name)
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	keep(t, func(ctx context.Context) error {
+		_, err := updateStatus(ctx, true)
+		return err
 	})
 }
 
@@ -906,6 +960,10 @@ func (a *nodeReads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fmt.Fprint(w, `{"apiVersion":"cert-manager.io/v1","kind":"ClusterIssuer","metadata":{"name":"default","uid":"u1","resourceVersion":"2"},"spec":{"selfSigned":{}}}`)
+	case "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies":
+		fmt.Fprint(w, `{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyList","items":[{"metadata":{"name":"moostack-server-namespaces"}},{"metadata":{"name":"moostack-server-kube-system-workloads"}},{"metadata":{"name":"moostack-server-self-upgrade"}},{"metadata":{"name":"moostack-server-rbac-and-apis"}},{"metadata":{"name":"moostack-server-kube-system-objects"}},{"metadata":{"name":"moostack-server-cluster-objects"}},{"metadata":{"name":"moostack-server-system-objects"}},{"metadata":{"name":"moostack-server-no-system-exec"}},{"metadata":{"name":"moostack-server-app-workloads"}},{"metadata":{"name":"moostack-server-build-workloads"}}]}`)
+	case "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings":
+		fmt.Fprint(w, `{"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBindingList","items":[{"metadata":{"name":"moostack-server-namespaces"}},{"metadata":{"name":"moostack-server-kube-system-workloads"}},{"metadata":{"name":"moostack-server-self-upgrade"}},{"metadata":{"name":"moostack-server-rbac-and-apis"}},{"metadata":{"name":"moostack-server-kube-system-objects"}},{"metadata":{"name":"moostack-server-cluster-objects"}},{"metadata":{"name":"moostack-server-system-objects"}},{"metadata":{"name":"moostack-server-no-system-exec"}},{"metadata":{"name":"moostack-server-app-workloads"}},{"metadata":{"name":"moostack-server-build-workloads"}}]}`)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)

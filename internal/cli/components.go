@@ -57,6 +57,6 @@ func consoleImageRef(version string) string {
 	return cluster.ConsoleImageRef(version)
 }
 
-func availableComponentUpdates(state clusterdir.State) []componentUpdate {
+func availableComponentUpdates(state cluster.State) []componentUpdate {
 	return cluster.AvailableUpdates(state)
 }
